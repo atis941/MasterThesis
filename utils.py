@@ -1,35 +1,73 @@
+# data/datapath related imports
 import shutil
-
-import torch
 import os
 import json
-from torch.nn.utils.rnn import pad_sequence
 from pathlib import Path
-import matplotlib.pyplot as plt
-import re
-from typing import Any, Dict, Iterable, Optional, Union, List
+
+# dataprocessing related imports
+import torch
+from torch.nn.utils.rnn import pad_sequence
 import torchaudio
 import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
 import editdistance
 import math
-from pathlib import Path
-from collections import Counter
+
+# import related with self-made files
 from Decoder import CTCDecoder
+from Upsampler import Upsampler
+
+# Other imports
+import re
+from typing import Any, Dict, Iterable, Optional, Union, List, TextIO, Callable
+import time
+from collections import Counter
 
 
-####### function for creating the VOCABULARY from the present dataset #######
 
-def map_phonemes_61_to_39(phoneme_indices: list[int],
-                          phoneme_mapping: dict) -> list[int]:
+def map_phonemes_61_to_39(
+    phoneme_indices: list[int],
+    phoneme_mapping: dict[str, list]
+) -> list[int]:
+    """
+    Convert phoneme indices from the 61-phoneme TIMIT vocabulary
+    to the reduced 39-phoneme vocabulary.
 
-    mapped_phonemes = []
+    Phonemes excluded from the reduced vocabulary (e.g. 'q')
+    are removed from the resulting sequence.
+
+    Parameters
+    ----------
+    phoneme_indices : list[int]
+        List of phoneme indices from the original 61-phoneme
+        vocabulary.
+
+    phoneme_mapping : dict[str, list]
+        Dictionary defining the mapping between the original
+        61-phoneme and the reduced 39-phoneme vocabulary.
+
+        The keys are string representations of the original
+        phoneme indices. The first element of each value
+        contains the corresponding reduced phoneme index
+        or None if the phoneme is excluded.
+
+    Returns
+    -------
+    list[int]
+        List of mapped phoneme indices in the 39-phoneme
+        vocabulary, preserving the original sequence order
+        and excluding unmapped phonemes.
+    """
+
+    mapped_phonemes: list[int] = []
 
     for phoneme_index in phoneme_indices:
 
-        # JSON dictionary keys are strings.
+        # JSON dictionary keys are strings
         mapped_index = phoneme_mapping[str(phoneme_index)][0]
 
-        # Skip phonemes excluded from the 39-phone vocabulary (q).
+        # Skip phonemes excluded from the reduced vocabulary
         if mapped_index is None:
             continue
 
@@ -37,10 +75,36 @@ def map_phonemes_61_to_39(phoneme_indices: list[int],
 
     return mapped_phonemes
 
-def build_phoneme_vocab(root_dir, save_dir=None):
-    phoneme_set = set()
+def build_phoneme_vocab(
+    root_dir: str | Path,
+    save_dir: str | Path | None = None
+) -> tuple[dict[str, int], dict[int, str]]:
+    """
+    Build phoneme vocabularies from TIMIT .PHN files,
+    reserving index 0 for the CTC blank token.
 
-    # iterate over the phoneme files and extract the phonemes
+    Parameters
+    ----------
+    root_dir : str | Path
+        Root directory containing the TIMIT dataset.
+
+    save_dir : str | Path | None, optional
+        Directory where the vocabularies are saved as JSON files.
+        If None, the vocabularies are not saved.
+
+    Returns
+    -------
+    tuple[dict[str, int], dict[int, str]]
+        1. element: phoneme_to_idx_vocab
+                    Maps phonemes to integer indices.
+
+        2. element: idx_to_phoneme_vocab
+                    Maps integer indices to phonemes.
+    """
+
+    phoneme_set: set[str] = set()
+
+    # Extract unique phonemes from all .PHN files
     for dirpath, _, filenames in os.walk(root_dir):
         for file in filenames:
             if file.endswith(".PHN"):
@@ -52,20 +116,22 @@ def build_phoneme_vocab(root_dir, save_dir=None):
                         phoneme = parts[2]
                         phoneme_set.add(phoneme)
 
-    # turn the list of extracted phonemes into a set -> for uniqueness
-    phoneme_list = sorted(list(phoneme_set))
+    # Sort unique phonemes to ensure consistent index assignment
+    phoneme_list = sorted(phoneme_set)
 
-    # explicitly define blank
-    phoneme_to_idx_vocab = {"<blank>": 0}
+    # Reserve index 0 for the CTC blank token
+    phoneme_to_idx_vocab: dict[str, int] = {"<blank>": 0}
 
-    # define the indices for all the other phonemes in the vocabulary
+    # Assign indices to the remaining phonemes
     for i, ph in enumerate(phoneme_list):
         phoneme_to_idx_vocab[ph] = i + 1
 
-    # create a vocabulary where the indices are the keys and the phonemes are the values
-    idx_to_phoneme_vocab = {i: ph for ph, i in phoneme_to_idx_vocab.items()}
+    # Create the inverse vocabulary
+    idx_to_phoneme_vocab: dict[int, str] = {
+        i: ph for ph, i in phoneme_to_idx_vocab.items()
+    }
 
-    # save the created vocabularies in json files
+    # Optionally save the vocabularies as JSON files
     if save_dir is not None:
         os.makedirs(save_dir, exist_ok=True)
 
@@ -78,8 +144,7 @@ def build_phoneme_vocab(root_dir, save_dir=None):
     return phoneme_to_idx_vocab, idx_to_phoneme_vocab
 
 
-####### Collate functions for the dataloaders #####
-def collate_fn_ctc(batch: list) -> tuple:
+def collate_fn_ctc(batch: list[tuple[torch.Tensor, torch.Tensor]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Collate function for variable-length TIMIT samples.
 
@@ -134,102 +199,93 @@ def collate_fn_ctc(batch: list) -> tuple:
     return padded_features, feature_lengths_original, concatenated_labels, label_lengths_original
 
 
-def collate_fn_ctc_time_domain_padding(batch: list,
-                                       mel_transform: torchaudio.transforms.MelSpectrogram,
-                                       hop_length: int,
-                                       apply_rzoh: bool) -> tuple:
+def collate_fn_ctc_time_domain_padding(
+    batch: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    mel_transform: torchaudio.transforms.MelSpectrogram,
+    hop_length: int,
+    apply_rzoh: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Collate function for variable-length TIMIT samples.
-    Also calculates the mel spectrogram for the padded time audio samples
+    Collate padded time-domain TIMIT samples and convert them
+    into log-Mel spectrogram features for CTC training.
 
     Parameters
     ----------
-    batch : list
-        List of tuples (waveform_tensor: tensor, 
-                        original_waveform_length: tensor, 
-                        phoneme_labels: tensor):
-        - features has shape [T, max_waveform_length]
-        - original_waveform_length is a scalar tensor
-        - phoneme_labels has shape [number_of_labels]
+    batch : list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+        List of (waveform, waveform_length, phoneme_labels) tuples:
+        - waveform: shape [1, max_waveform_length]
+        - waveform_length: scalar tensor
+        - phoneme_labels: shape [L]
 
-    mel_spectrogram: torchaudio.transforms.MelSpectrogram
-        the mel spectrogram function to turn the time domain samples into frequency domain features
+    mel_transform : torchaudio.transforms.MelSpectrogram
+        Transformation used to calculate Mel spectrograms.
 
-    hop_length: int
-        the hop length of the mel spectrogram. Necesary to be a parameter to calculate the length of the valid scpectrogram features
+    hop_length : int
+        Number of waveform samples between consecutive Mel frames.
 
-    apply_rzoh: bool
-        whether to apply RZOH padding to the mel spectrogram features or not
+    apply_rzoh : bool
+        Whether to pad the temporal dimension to a multiple of 128
+        for RZOH compatibility.
+
     Returns
     -------
-    tuple: 
-        1. element: mel_specs : torch.Tensor
-                    The spectrogram features -> inputs of the model
-                    Shape [B, T_max, 80]
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        1. element: mel_specs
+                    Shape [B, T_max, n_mels]
 
-        2. element: orig_feature_lengths : torch.Tensor
-                    the original length of the spectrogram features without the padding -> input to ctc
+        2. element: orig_feature_lengths
+                    Valid Mel frame counts before padding.
                     Shape [B]
 
-        3. element: concatenated_labels : torch.Tensor
-                    The concatenated labels -> input to ctc
-                    Shape [B, L_max]
+        3. element: concatenated_labels
+                    Shape [sum(label_lengths)]
 
-        4. element: label_lengths : torch.Tensor
-                    The label length of each feature in the batch -> input to ctc
+        4. element: label_lengths
                     Shape [B]
     """
-    # zip the batch
+
+    # Separate waveforms, waveform lengths and phoneme labels
     waveform_list, waveform_length_list, phoneme_label_list = zip(*batch)
 
-    # [B, 1, max_waveform_length]
+    # Stack padded waveforms: [B, 1, max_waveform_length]
     waveform_batch = torch.stack(waveform_list, dim=0)
 
-    # [B]
+    # Stack original waveform lengths: [B]
     waveform_length_batch = torch.stack(waveform_length_list, dim=0)
 
-    # Calculate Mel spectrogram from padded waveforms
-    # [B, 1, n_mels, T_max]
+    # Calculate Mel spectrograms: [B, 1, n_mels, T_max]
     mel_specs = mel_transform(waveform_batch)
 
-    # Remove channel dimension:
+    # Remove the channel dimension
     # [B, 1, n_mels, T_max] -> [B, n_mels, T_max]
     if mel_specs.dim() == 4:
         mel_specs = mel_specs.squeeze(1)
 
-    # log compression -> mel spectrogram values can vary over several orders of magnitude.
-    # taking the logarithm, compresses this dynamic range and makes learning easier for the neural network
+    # Apply logarithmic compression to reduce the dynamic range
     mel_specs = torch.log(mel_specs + 1e-6)
 
-    # Change shape for the model:
+    # Rearrange dimensions for the model
     # [B, n_mels, T_max] -> [B, T_max, n_mels]
     mel_specs = mel_specs.transpose(1, 2)
 
-    # Calculate real Mel lengths from original waveform lengths.
-    # This assumes center=True in MelSpectrogram.
+    # Calculate valid Mel frame counts (assumes center=True)
     orig_feature_lengths = waveform_length_batch // hop_length + 1
 
-    # Safety: CTC input lengths must not be larger than actual T_max
+    # Ensure valid lengths do not exceed the actual temporal dimension
     orig_feature_lengths = torch.clamp(
-        orig_feature_lengths, max=mel_specs.shape[1])
+        orig_feature_lengths,
+        max=mel_specs.shape[1]
+    )
 
-    # -----------------------------------------------------------
-    # Pad Mel spectrogram temporal dimension for RZOH compatibility
-    # -----------------------------------------------------------
+    # Apply optional temporal padding for RZOH compatibility
     if apply_rzoh:
         rzoh_max_downscale = 128
-
-        # Current number of Mel frames in the batch
         current_mel_length = mel_specs.shape[1]
 
-        # Calculate the additional frames needed to reach
-        # the next multiple of 128
-        padding_amount = (
-            -current_mel_length
-        ) % rzoh_max_downscale
+        # Calculate padding to reach the next multiple of 128
+        padding_amount = (-current_mel_length) % rzoh_max_downscale
 
-        # mel_specs shape: [B, T, n_mels]
-        # Pad only the temporal dimension (T), not the Mel features
+        # Pad only the temporal dimension
         mel_specs = torch.nn.functional.pad(
             mel_specs,
             pad=(0, 0, 0, padding_amount),
@@ -237,44 +293,71 @@ def collate_fn_ctc_time_domain_padding(batch: list,
             value=0.0
         )
 
-    # Label lengths: [B]
+    # Calculate original label lengths: [B]
     label_lengths = torch.tensor(
         [labels.shape[0] for labels in phoneme_label_list],
         dtype=torch.long
     )
 
-    # CTC expects concatenated labels, not padded labels
+    # Concatenate target sequences for CTC loss
     concatenated_labels = torch.cat(phoneme_label_list, dim=0)
 
-    return mel_specs, orig_feature_lengths, concatenated_labels, label_lengths
+    return (
+        mel_specs,
+        orig_feature_lengths,
+        concatenated_labels,
+        label_lengths
+    )
 
-def check_timit_boundaries(dataset_path: str):
+def check_timit_boundaries(dataset_path: str | Path) -> list[str]:
+    """
+    Check whether TIMIT recordings start and end with the
+    silence phoneme 'h#' and print boundary statistics.
 
+    Parameters
+    ----------
+    dataset_path : str | Path
+        Root directory containing the TIMIT dataset.
+
+    Returns
+    -------
+    list[str]
+        Paths to empty .PHN files or files that do not
+        start and end with 'h#'.
+    """
+
+    # Recursively collect all phoneme annotation files
     phn_files = list(Path(dataset_path).rglob("*.PHN"))
 
-    first_phonemes = Counter()
-    last_phonemes = Counter()
+    # Count occurrences of boundary phonemes
+    first_phonemes: Counter[str] = Counter()
+    last_phonemes: Counter[str] = Counter()
 
-    invalid_files = []
+    invalid_files: list[str] = []
 
     for phn_file in phn_files:
 
+        # Read non-empty annotation lines
         with open(phn_file, "r") as file:
             lines = [line.strip() for line in file if line.strip()]
 
+        # Mark empty annotation files as invalid
         if not lines:
             invalid_files.append(str(phn_file))
             continue
 
+        # Extract the first and last phonemes
         first_phoneme = lines[0].split()[-1]
         last_phoneme = lines[-1].split()[-1]
 
         first_phonemes[first_phoneme] += 1
         last_phonemes[last_phoneme] += 1
 
+        # Check whether both boundaries contain the silence phoneme
         if first_phoneme != "h#" or last_phoneme != "h#":
             invalid_files.append(str(phn_file))
 
+    # Print boundary statistics
     print(f"Total recordings: {len(phn_files)}")
     print(f"First phonemes: {first_phonemes}")
     print(f"Last phonemes: {last_phonemes}")
@@ -282,59 +365,65 @@ def check_timit_boundaries(dataset_path: str):
 
     return invalid_files
 
-def collate_fn_ctc_time_domain_features_during_training(batch: list,
-                                                        apply_rzoh: bool = False) -> tuple:
+def collate_fn_ctc_time_domain_features_during_training(batch: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+                                                        apply_rzoh: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Collate already padded time-domain TIMIT waveforms for CTC.
+    Collate padded time-domain TIMIT waveforms for CTC training.
 
-    Each dataset item contains:
-        waveform: [1, T_max]
-        original_waveform_length: scalar
-        phoneme_labels: [L]
+    Parameters
+    ----------
+    batch : list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+        List of (waveform, waveform_length, phoneme_labels) tuples:
+        - waveform: shape [1, T_max]
+        - waveform_length: scalar tensor
+        - phoneme_labels: shape [L]
+
+    apply_rzoh : bool, optional
+        Whether to pad the temporal dimension to a multiple of 128
+        for RZOH compatibility. Defaults to False.
 
     Returns
     -------
-    waveform_batch:
-        Time-domain model inputs with shape [B, T_max, 1]
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        1. element: waveform_batch
+                    Shape [B, T_max, 1]
 
-    waveform_lengths:
-        Original unpadded waveform lengths with shape [B]
+        2. element: waveform_lengths
+                    Original unpadded waveform lengths.
+                    Shape [B]
 
-    concatenated_labels:
-        All target phoneme sequences concatenated into one tensor, shape
-        [sum(label_lengths)]
+        3. element: concatenated_labels
+                    Shape [sum(label_lengths)]
 
-    label_lengths:
-        Length of each target phoneme sequence, shape [B]
+        4. element: label_lengths
+                    Shape [B]
     """
 
+    # Separate waveforms, waveform lengths and phoneme labels
     waveform_list, waveform_length_list, phoneme_label_list = zip(*batch)
 
-    # [B, 1, T_max]
+    # Stack padded waveforms: [B, 1, T_max]
     waveform_batch = torch.stack(waveform_list, dim=0)
 
-    # [B, T_max, 1]
+    # Rearrange dimensions for the model
+    # [B, 1, T_max] -> [B, T_max, 1]
     waveform_batch = waveform_batch.transpose(1, 2)
 
-    # Original valid waveform lengths
+    # Stack original waveform lengths: [B]
     waveform_lengths = torch.stack(
         waveform_length_list,
         dim=0
     ).to(dtype=torch.long)
 
-    # -------------------------------------------------------
-    # RZOH padding
-    # -------------------------------------------------------
+    # Apply optional temporal padding for RZOH compatibility
     if apply_rzoh:
-
         rzoh_max_downscale = 128
-
         current_waveform_length = waveform_batch.shape[1]
 
-        padding_amount = (
-            -current_waveform_length
-        ) % rzoh_max_downscale
+        # Calculate padding to reach the next multiple of 128
+        padding_amount = (-current_waveform_length) % rzoh_max_downscale
 
+        # Pad only the temporal dimension
         waveform_batch = torch.nn.functional.pad(
             waveform_batch,
             pad=(0, 0, 0, padding_amount),
@@ -342,16 +431,14 @@ def collate_fn_ctc_time_domain_features_during_training(batch: list,
             value=0.0
         )
 
-    # Label lengths
+    # Calculate original label lengths: [B]
     label_lengths = torch.tensor(
         [labels.shape[0] for labels in phoneme_label_list],
         dtype=torch.long
     )
 
-    concatenated_labels = torch.cat(
-        phoneme_label_list,
-        dim=0
-    )
+    # Concatenate target sequences for CTC loss
+    concatenated_labels = torch.cat(phoneme_label_list, dim=0)
 
     return (
         waveform_batch,
@@ -361,42 +448,45 @@ def collate_fn_ctc_time_domain_features_during_training(batch: list,
     )
 
 
-def calculate_phoneme_mel_statistics(
-    mel_spectrogram,
-    phoneme_intervals,
-    hop_length,
-    sample_rate
-):
+def calculate_phoneme_mel_statistics(mel_spectrogram: torch.Tensor,
+                                     phoneme_intervals: list[dict],
+                                     hop_length: int,
+                                     sample_rate: int) -> list[dict]:
     """
-    Calculate the average Mel value of every Mel-frequency
-    band during each phoneme interval.
+    Calculate average Mel-frequency values and identify the
+    strongest Mel-frequency bin for each phoneme occurrence.
 
     Parameters
     ----------
     mel_spectrogram : torch.Tensor
-        Shape [T, n_mels]
+        Mel spectrogram with shape [T, n_mels].
 
     phoneme_intervals : list[dict]
-        Output of load_phoneme_intervals().
+        Phoneme intervals returned by load_phoneme_intervals().
 
     hop_length : int
-        Mel spectrogram hop length in waveform samples.
+        Number of waveform samples between consecutive Mel frames.
 
     sample_rate : int
-        Audio sample rate.
+        Audio sampling rate in Hz.
 
     Returns
     -------
     list[dict]
-        Statistics for every phoneme occurrence.
+        Statistics for each phoneme occurrence, including:
+        - phoneme and its temporal boundaries
+        - start and end frame indices
+        - number of Mel frames
+        - average Mel values: shape [n_mels]
+        - strongest Mel bin and its average value
+
+        Mel statistics are None if the interval contains no frames.
     """
 
-    time_step_seconds = (
-        hop_length / sample_rate
-    )
+    # Calculate the temporal resolution of the Mel spectrogram
+    time_step_seconds = hop_length / sample_rate
 
-    phoneme_mel_statistics = []
-
+    phoneme_mel_statistics: list[dict] = []
 
     for interval in phoneme_intervals:
 
@@ -404,122 +494,92 @@ def calculate_phoneme_mel_statistics(
         start_time = interval["start_time"]
         end_time = interval["end_time"]
 
+        # Convert temporal boundaries to Mel frame indices
+        start_frame = int(np.ceil(start_time / time_step_seconds))
+        end_frame = int(np.ceil(end_time / time_step_seconds))
 
-        #######################################################
-        # Convert time interval → Mel-frame indices
-
-        start_frame = int(
-            np.ceil(start_time / time_step_seconds)
-        )
-
-        end_frame = int(
-            np.ceil(end_time / time_step_seconds)
-        )
-
-
-        #######################################################
-        # Make sure indices stay inside the spectrogram
+        # Ensure frame indices remain within spectrogram boundaries
         start_frame = max(
-            0,
-            min(start_frame, mel_spectrogram.shape[0])
+            0, min(start_frame, mel_spectrogram.shape[0])
         )
 
         end_frame = max(
-            start_frame,
-            min(end_frame, mel_spectrogram.shape[0])
+            start_frame, min(end_frame, mel_spectrogram.shape[0])
         )
 
-
-        #######################################################
-        # Select all Mel frames belonging to this phoneme
-        #
-        # Shape:
-        #
-        # [number_of_phoneme_frames, 80]
-
-        phoneme_mel = mel_spectrogram[
-            start_frame:end_frame,
-            :
-        ]
-
-
-        #######################################################
-        # Average across TIME
-        #
-        # [N_frames, 80]
-        #        ↓
-        #      [80]
+        # Extract Mel frames belonging to the phoneme
+        # Shape: [number_of_phoneme_frames, n_mels]
+        phoneme_mel = mel_spectrogram[start_frame:end_frame, :]
 
         if phoneme_mel.shape[0] > 0:
 
-            average_mel_values = (
-                phoneme_mel.mean(dim=0)
-            )
+            # Average across the temporal dimension
+            # [number_of_phoneme_frames, n_mels] -> [n_mels]
+            average_mel_values = phoneme_mel.mean(dim=0)
 
+            # Identify the Mel bin with the highest average value
             strongest_mel_bin = int(
-                torch.argmax(
-                    average_mel_values
-                ).item()
+                torch.argmax(average_mel_values).item()
             )
 
             strongest_average_value = float(
-                average_mel_values[
-                    strongest_mel_bin
-                ].item()
+                average_mel_values[strongest_mel_bin].item()
             )
 
         else:
 
+            # Handle phoneme intervals containing no Mel frames
             average_mel_values = None
             strongest_mel_bin = None
             strongest_average_value = None
 
-
-        #######################################################
-
+        # Store statistics for the current phoneme occurrence
         phoneme_mel_statistics.append({
-
             "phoneme": phoneme,
-
             "start_time": start_time,
             "end_time": end_time,
-
             "start_frame": start_frame,
             "end_frame": end_frame,
-
-            "number_of_frames":
-                end_frame - start_frame,
-
-            "average_mel_values":
-                average_mel_values,
-
-            "strongest_mel_bin":
-                strongest_mel_bin,
-
-            "strongest_average_value":
-                strongest_average_value
+            "number_of_frames": end_frame - start_frame,
+            "average_mel_values": average_mel_values,
+            "strongest_mel_bin": strongest_mel_bin,
+            "strongest_average_value": strongest_average_value
         })
-
 
     return phoneme_mel_statistics
 
-###### FUNCTTIONS for saving the results #####
+
 def make_json_serializable(obj: Any) -> Any:
     """
-    Convert common Python / PyTorch objects into JSON-serializable values.
+    Recursively convert Python and PyTorch objects into
+    JSON-serializable values.
+
+    Parameters
+    ----------
+    obj : Any
+        Object to be converted.
+
+    Returns
+    -------
+    Any
+        JSON-serializable representation of the input object.
+        Tensors are represented by their metadata rather than
+        their numerical values.
     """
+
+    # Return native JSON-compatible values unchanged
     if isinstance(obj, (str, int, float, bool)) or obj is None:
         return obj
 
+    # Convert filesystem paths to strings
     if isinstance(obj, Path):
         return str(obj)
 
-    if isinstance(obj, torch.device):
+    # Convert PyTorch devices and data types to strings
+    if isinstance(obj, (torch.device, torch.dtype)):
         return str(obj)
 
-    if isinstance(obj, torch.dtype):
-        return str(obj)
-
+    # Represent tensors using their metadata
     if isinstance(obj, torch.Tensor):
         return {
             "type": "torch.Tensor",
@@ -528,13 +588,18 @@ def make_json_serializable(obj: Any) -> Any:
             "device": str(obj.device),
         }
 
+    # Recursively convert dictionary keys and values
     if isinstance(obj, dict):
-        return {str(k): make_json_serializable(v) for k, v in obj.items()}
+        return {
+            str(k): make_json_serializable(v)
+            for k, v in obj.items()
+        }
 
+    # Recursively convert collections into lists
     if isinstance(obj, (list, tuple, set)):
         return [make_json_serializable(v) for v in obj]
 
-    # fallback
+    # Convert unsupported object types to strings
     return str(obj)
 
 def load_phoneme_intervals(phn_file_path: str,
@@ -687,100 +752,125 @@ def save_training_result(
 
 
 
-def ctc_greedy_decode_ids( # for the inference and feature maps cell
-    prediction_ids,
-    blank_index=0
-):
+def ctc_greedy_decode_ids(prediction_ids: list[int],
+                          blank_index: int = 0) -> list[int]:
     """
-    Collapse repeated CTC predictions and remove blank tokens.
+    Decode CTC predictions by collapsing consecutive repeated
+    tokens and removing blank tokens.
 
-    Example:
-        [0, 5, 5, 0, 8, 8, 8, 3]
+    Parameters
+    ----------
+    prediction_ids : list[int]
+        Predicted phoneme indices for each time step.
 
-    becomes:
-        [5, 8, 3]
+    blank_index : int, optional
+        Index of the CTC blank token. Defaults to 0.
+
+    Returns
+    -------
+    list[int]
+        Decoded sequence of phoneme indices.
+
+    Examples
+    --------
+    [0, 5, 5, 0, 8, 8, 8, 3] -> [5, 8, 3]
+    [0, 5, 5, 0, 5, 0]       -> [5, 5]
     """
 
-    decoded_ids = []
-    previous_id = None
+    decoded_ids: list[int] = []
+    previous_id: int | None = None
 
     for current_id in prediction_ids:
 
-        if (
-            current_id != blank_index
-            and current_id != previous_id
-        ):
+        # Append non-blank tokens that differ from the previous token
+        if current_id != blank_index and current_id != previous_id:
             decoded_ids.append(current_id)
 
+        # Track the previous token, including blank tokens
         previous_id = current_id
 
     return decoded_ids
 
-def align_phoneme_sequences( # for inference and feature maps cells
-    predicted,
-    target
-):
+def align_phoneme_sequences(predicted: list[str],
+                            target: list[str]) -> tuple[list[str], list[str], dict[str, int]]:
     """
     Align predicted and target phoneme sequences using
     Levenshtein dynamic programming.
+
+    Parameters
+    ----------
+    predicted : list[str]
+        Predicted phoneme sequence.
+
+    target : list[str]
+        Ground-truth phoneme sequence.
+
+    Returns
+    -------
+    tuple[list[str], list[str], dict[str, int]]
+        1. element: aligned_predictions
+                    Aligned predicted phonemes, with '-' indicating
+                    deleted phonemes.
+
+        2. element: aligned_targets
+                    Aligned target phonemes, with '-' indicating
+                    inserted phonemes.
+
+        3. element: operation_counts
+                    Number of correct predictions, substitutions,
+                    insertions, deletions and total edit distance.
     """
 
     num_target = len(target)
     num_predicted = len(predicted)
 
-    distance = [
+    # Initialize the edit-distance matrix
+    distance: list[list[int]] = [
         [0] * (num_predicted + 1)
         for _ in range(num_target + 1)
     ]
 
+    # Initialize deletion costs
     for target_index in range(num_target + 1):
         distance[target_index][0] = target_index
 
+    # Initialize insertion costs
     for predicted_index in range(num_predicted + 1):
         distance[0][predicted_index] = predicted_index
 
-    # ---------------------------------------------------------
-    # Calculate edit-distance matrix
-    # ---------------------------------------------------------
-
+    # Calculate the edit-distance matrix
     for target_index in range(1, num_target + 1):
-
         for predicted_index in range(1, num_predicted + 1):
 
             target_phoneme = target[target_index - 1]
             predicted_phoneme = predicted[predicted_index - 1]
 
             substitution_cost = (
-                0
-                if target_phoneme == predicted_phoneme
-                else 1
+                0 if target_phoneme == predicted_phoneme else 1
             )
 
             distance[target_index][predicted_index] = min(
-
-                # deletion
+                # Deletion
                 distance[target_index - 1][predicted_index] + 1,
 
-                # insertion
+                # Insertion
                 distance[target_index][predicted_index - 1] + 1,
 
-                # match / substitution
+                # Match or substitution
                 distance[target_index - 1][predicted_index - 1]
                 + substitution_cost
             )
 
-    # ---------------------------------------------------------
-    # Backtracking
-    # ---------------------------------------------------------
-
-    aligned_targets = []
-    aligned_predictions = []
+    # Initialize aligned sequences and operation counters
+    aligned_targets: list[str] = []
+    aligned_predictions: list[str] = []
 
     substitutions = 0
     insertions = 0
     deletions = 0
     correct = 0
 
+    # Start backtracking from the bottom-right matrix element
     target_index = num_target
     predicted_index = num_predicted
 
@@ -793,18 +883,14 @@ def align_phoneme_sequences( # for inference and feature maps cells
             predicted_phoneme = predicted[predicted_index - 1]
 
             substitution_cost = (
-                0
-                if target_phoneme == predicted_phoneme
-                else 1
+                0 if target_phoneme == predicted_phoneme else 1
             )
 
             if (
                 distance[target_index][predicted_index]
-                ==
-                distance[target_index - 1][predicted_index - 1]
+                == distance[target_index - 1][predicted_index - 1]
                 + substitution_cost
             ):
-
                 aligned_targets.append(target_phoneme)
                 aligned_predictions.append(predicted_phoneme)
 
@@ -821,16 +907,10 @@ def align_phoneme_sequences( # for inference and feature maps cells
         # Deletion
         if (
             target_index > 0
-            and
-            distance[target_index][predicted_index]
-            ==
-            distance[target_index - 1][predicted_index] + 1
+            and distance[target_index][predicted_index]
+            == distance[target_index - 1][predicted_index] + 1
         ):
-
-            aligned_targets.append(
-                target[target_index - 1]
-            )
-
+            aligned_targets.append(target[target_index - 1])
             aligned_predictions.append("-")
 
             deletions += 1
@@ -840,27 +920,22 @@ def align_phoneme_sequences( # for inference and feature maps cells
 
         # Insertion
         aligned_targets.append("-")
-
-        aligned_predictions.append(
-            predicted[predicted_index - 1]
-        )
+        aligned_predictions.append(predicted[predicted_index - 1])
 
         insertions += 1
         predicted_index -= 1
 
+    # Restore the original chronological sequence order
     aligned_targets.reverse()
     aligned_predictions.reverse()
 
-    operation_counts = {
+    # Collect alignment statistics
+    operation_counts: dict[str, int] = {
         "correct": correct,
         "substitutions": substitutions,
         "insertions": insertions,
         "deletions": deletions,
-        "edit_distance": (
-            substitutions
-            + insertions
-            + deletions
-        )
+        "edit_distance": substitutions + insertions + deletions
     }
 
     return (
@@ -869,25 +944,32 @@ def align_phoneme_sequences( # for inference and feature maps cells
         operation_counts
     )
 
-def edit_distance(seq1, seq2, device=None):
+def edit_distance(seq1: list[int] | torch.Tensor,
+                  seq2: list[int] | torch.Tensor,
+                  device: torch.device | str | None = None) -> int:
     """
-    Compute Levenshtein edit distance between two sequences using a PyTorch tensor
-    as the dynamic-programming table.
+    Calculate the Levenshtein edit distance between two sequences
+    using a PyTorch-based dynamic programming table.
 
     Parameters
     ----------
-    seq1 : list[int] or torch.Tensor
-        First sequence.
-    seq2 : list[int] or torch.Tensor
-        Second sequence.
-    device : torch.device or None
-        Device for the DP tensor.
+    seq1 : list[int] | torch.Tensor
+        First sequence of phoneme indices.
+
+    seq2 : list[int] | torch.Tensor
+        Second sequence of phoneme indices.
+
+    device : torch.device | str | None, optional
+        Device on which the computation is performed.
 
     Returns
     -------
     int
-        Edit distance between seq1 and seq2.
+        Minimum number of insertions, deletions and substitutions
+        required to transform seq1 into seq2.
     """
+
+    # Convert input sequences to integer tensors
     if not torch.is_tensor(seq1):
         seq1 = torch.tensor(seq1, dtype=torch.long, device=device)
     else:
@@ -898,148 +980,103 @@ def edit_distance(seq1, seq2, device=None):
     else:
         seq2 = seq2.to(device=device, dtype=torch.long)
 
+    # Determine sequence lengths
     m = seq1.numel()
     n = seq2.numel()
 
-    dp = torch.zeros((m + 1, n + 1), dtype=torch.long, device=seq1.device)
+    # Initialize the edit-distance matrix: [m + 1, n + 1]
+    dp = torch.zeros(
+        (m + 1, n + 1),
+        dtype=torch.long,
+        device=seq1.device
+    )
 
+    # Initialize deletion and insertion costs
     dp[:, 0] = torch.arange(m + 1, device=seq1.device)
     dp[0, :] = torch.arange(n + 1, device=seq1.device)
 
+    # Calculate the edit-distance matrix
     for i in range(1, m + 1):
         for j in range(1, n + 1):
+
+            # Matching phonemes require no additional operation
             if seq1[i - 1] == seq2[j - 1]:
                 dp[i, j] = dp[i - 1, j - 1]
+
             else:
+
+                # Select the operation with the lowest cost
                 dp[i, j] = 1 + torch.min(torch.stack([
-                    dp[i - 1, j],     # deletion
-                    dp[i, j - 1],     # insertion
-                    dp[i - 1, j - 1]  # substitution
+                    dp[i - 1, j],      # Deletion
+                    dp[i, j - 1],      # Insertion
+                    dp[i - 1, j - 1]   # Substitution
                 ]))
 
+    # Return the final edit distance
     return int(dp[m, n].item())
-
-def sweep(current_scale, remaining_depth, upper_bound=16):
-    """Generates a large number of possible step_scale configurations and sweeping over them"""
-    if remaining_depth == 0:
-        return [[]]
-
-    results = []
-
-    for i in range(1, upper_bound+1):
-
-        if current_scale*i > upper_bound+1:
-            break
-
-        results += [
-            [current_scale*i, *ans]
-            for ans in sweep(
-                current_scale*i,
-                remaining_depth - 1,
-                upper_bound=upper_bound
-            )
-        ]
-
-    return results
-
-
-def compute_batch_per_from_log_probs__inefficient(log_probs,
-                                                  input_lengths,
-                                                  targets,
-                                                  target_lengths,
-                                                  blank_idx=0):
-    """
-    Compute PER statistics for one batch.
-
-    Parameters
-    ----------
-    log_probs : torch.Tensor
-        Shape [batch, time, vocab_size]
-    input_lengths : torch.Tensor
-        Shape [batch]
-    targets : torch.Tensor
-        Concatenated target phoneme indices, shape [sum(target_lengths)]
-    target_lengths : torch.Tensor
-        Shape [batch]
-    blank_idx : int
-        Blank index used in CTC.
-
-    Returns
-    -------
-    batch_per : float
-        Batch phoneme error rate
-    total_edit_distance : int
-        Sum of edit distances over all utterances in batch
-    total_target_length : int
-        Sum of target phoneme lengths over all utterances in batch
-    """
-    pred_ids_batch = torch.argmax(log_probs, dim=-1)   # [B, T]
-    batch_size = pred_ids_batch.size(0)
-
-    total_edit_distance = 0
-    total_target_length = 0
-
-    target_offset = 0
-
-    for b in range(batch_size):
-        current_input_length = int(input_lengths[b].item())
-        current_target_length = int(target_lengths[b].item())
-
-        # predicted sequence for one utterance
-        pred_ids = pred_ids_batch[b,
-                                  :current_input_length].detach().cpu().tolist()
-        decoded_pred = ctc_greedy_decode(pred_ids, blank_idx=blank_idx)
-
-        # target sequence for one utterance
-        target_seq = targets[target_offset:target_offset +
-                             current_target_length].detach().cpu().tolist()
-        target_offset += current_target_length
-
-        # edit distance
-        dist = edit_distance(decoded_pred, target_seq)
-
-        total_edit_distance += dist
-        total_target_length += current_target_length
-
-    batch_per = total_edit_distance / \
-        total_target_length if total_target_length > 0 else 0.0
-
-    return batch_per, total_edit_distance, total_target_length
 
 
 def decode_batch_to_phonemes(log_probs: torch.Tensor,
                              input_lengths: torch.Tensor,
                              targets: torch.Tensor,
                              target_lengths: torch.Tensor,
-                             idx_to_phoneme: dict,
-                             decoder: CTCDecoder):
+                             idx_to_phoneme: dict[int, str],
+                             decoder: CTCDecoder) -> list[tuple[list[str], list[str]]]:
     """
-    Decode a batch and return a list of
-    (predicted_phonemes, target_phonemes).
+    Decode a batch of CTC predictions and convert predicted
+    and target phoneme indices into phoneme symbols.
+
+    Parameters
+    ----------
+    log_probs : torch.Tensor
+        Model output log probabilities with shape [B, T, C].
+
+    input_lengths : torch.Tensor
+        Valid output sequence lengths with shape [B].
+
+    targets : torch.Tensor
+        Concatenated target phoneme indices.
+        Shape [sum(target_lengths)].
+
+    target_lengths : torch.Tensor
+        Length of each target sequence with shape [B].
+
+    idx_to_phoneme : dict[int, str]
+        Dictionary mapping phoneme indices to phoneme symbols.
+
+    decoder : CTCDecoder
+        CTC decoder used to decode model predictions.
+
+    Returns
+    -------
+    list[tuple[list[str], list[str]]]
+        List of (predicted_phonemes, target_phonemes) tuples,
+        one for each recording in the batch.
     """
 
-    # Decode the entire batch using the CTCDecoder class
+    # Decode the entire batch using the CTC decoder
     decoded_predictions = decoder(
         logits=log_probs,
         valid_output_lengths=input_lengths
     )
 
-    decoded_results = []
+    decoded_results: list[tuple[list[str], list[str]]] = []
 
+    # Track the current position in the concatenated targets
     offset = 0
 
     for i, decoded_pred in enumerate(decoded_predictions):
 
-        # Convert predicted phoneme indices to phoneme symbols
+        # Convert predicted indices to phoneme symbols
         pred_phonemes = [
             idx_to_phoneme[p] for p in decoded_pred
         ]
 
-        # Extract the target phonemes for the current recording
+        # Extract the target sequence for the current recording
         tgt_len = target_lengths[i].item()
-
         tgt_seq = targets[offset:offset + tgt_len].cpu().tolist()
 
+        # Advance the offset to the next target sequence
         offset += tgt_len
 
         # Convert target indices to phoneme symbols
@@ -1047,6 +1084,7 @@ def decode_batch_to_phonemes(log_probs: torch.Tensor,
             idx_to_phoneme[t] for t in tgt_seq
         ]
 
+        # Store predicted and target phoneme sequences
         decoded_results.append(
             (pred_phonemes, tgt_phonemes)
         )
@@ -1061,28 +1099,33 @@ def own_ctc_prefix_beam_search(
     blank_idx: int = 0
 ) -> list[int]:
     """
-    CTC prefix beam search decoding for one recording.
+    Decode a single recording using CTC prefix beam search.
 
     Parameters
     ----------
     log_probs : torch.Tensor
-        Log probabilities with shape [T, C].
-        T: Number of time steps.
-        C: Number of classes, including blank.
+        Log probabilities with shape [T, C], where T is the
+        number of time steps and C is the number of classes.
 
-    beam_width : int
-        Maximum number of candidate prefixes retained
-        after each time step.
+    beam_width : int, optional
+        Maximum number of candidate prefixes retained at each
+        time step. Defaults to 10.
 
-    blank_idx : int
-        Index of the CTC blank symbol.
+    blank_idx : int, optional
+        Index of the CTC blank token. Defaults to 0.
 
     Returns
     -------
     list[int]
-        Decoded phoneme indices.
+        Most probable decoded sequence of phoneme indices.
+
+    Raises
+    ------
+    ValueError
+        If the input shape, beam width or blank index is invalid.
     """
 
+    # Validate input parameters
     if log_probs.ndim != 2:
         raise ValueError("log_probs must have shape [T, C]")
 
@@ -1097,234 +1140,140 @@ def own_ctc_prefix_beam_search(
     if not 0 <= blank_idx < C:
         raise ValueError("blank_idx is outside the vocabulary")
 
-    def log_add(a, b):
-        """Numerically stable log(exp(a) + exp(b))."""
-        return math.logaddexp(a, b)
+    def log_add(a: float, b: float) -> float:
+        """Calculate log(exp(a) + exp(b)) in a numerically stable way."""
+        return float(np.logaddexp(a, b))
 
     NEG_INF = -math.inf
 
-    # prefix -> (probability ending in blank,
-    #            probability ending in non-blank)
-    beams = {
+    # Initialize the beam with an empty prefix.
+    # Each prefix stores two log probabilities:
+    # - probability of alignments ending with a blank
+    # - probability of alignments ending with a non-blank token
+    beams: dict[tuple[int, ...], tuple[float, float]] = {
         (): (0.0, NEG_INF)
     }
 
     for t in range(T):
 
-        next_beams = {}
+        next_beams: dict[tuple[int, ...], tuple[float, float]] = {}
 
         for prefix, (p_blank, p_nonblank) in beams.items():
 
+            # Calculate the total log probability of the prefix
             p_total = log_add(p_blank, p_nonblank)
 
-            # Case 1: Extend alignment with blank.
+            # Case 1: Extend the alignment with a blank token.
             # The decoded prefix remains unchanged.
             p = float(log_probs[t, blank_idx])
 
             nb_blank, nb_nonblank = next_beams.get(
-                prefix,
-                (NEG_INF, NEG_INF)
+                prefix, (NEG_INF, NEG_INF)
             )
 
-            nb_blank = log_add(
-                nb_blank,
-                p_total + p
-            )
+            nb_blank = log_add(nb_blank, p_total + p)
 
-            next_beams[prefix] = (
-                nb_blank,
-                nb_nonblank
-            )
+            next_beams[prefix] = (nb_blank, nb_nonblank)
 
-            # Case 2: Extend alignment with a phoneme
+            # Case 2: Extend the alignment with a phoneme
             for c in range(C):
 
                 if c == blank_idx:
                     continue
 
                 p = float(log_probs[t, c])
-
                 last = prefix[-1] if prefix else None
 
                 if c == last:
 
-                    # Repeating the last phoneme without
-                    # an intervening blank does not change
-                    # the decoded prefix.
+                    # Repeated phoneme without an intervening blank:
+                    # the decoded prefix remains unchanged.
                     nb_blank, nb_nonblank = next_beams.get(
-                        prefix,
-                        (NEG_INF, NEG_INF)
+                        prefix, (NEG_INF, NEG_INF)
                     )
 
                     nb_nonblank = log_add(
-                        nb_nonblank,
-                        p_nonblank + p
+                        nb_nonblank, p_nonblank + p
                     )
 
-                    next_beams[prefix] = (
-                        nb_blank,
-                        nb_nonblank
-                    )
+                    next_beams[prefix] = (nb_blank, nb_nonblank)
 
-                    # Repeating the last phoneme after
-                    # a blank creates a new phoneme.
+                    # Repeated phoneme after a blank:
+                    # extend the prefix with the same phoneme.
                     new_prefix = prefix + (c,)
 
                     nb_blank, nb_nonblank = next_beams.get(
-                        new_prefix,
-                        (NEG_INF, NEG_INF)
+                        new_prefix, (NEG_INF, NEG_INF)
                     )
 
                     nb_nonblank = log_add(
-                        nb_nonblank,
-                        p_blank + p
+                        nb_nonblank, p_blank + p
                     )
 
-                    next_beams[new_prefix] = (
-                        nb_blank,
-                        nb_nonblank
-                    )
+                    next_beams[new_prefix] = (nb_blank, nb_nonblank)
 
                 else:
 
-                    # Different phoneme:
-                    # extend the decoded prefix.
+                    # Different phoneme: extend the decoded prefix
                     new_prefix = prefix + (c,)
 
                     nb_blank, nb_nonblank = next_beams.get(
-                        new_prefix,
-                        (NEG_INF, NEG_INF)
+                        new_prefix, (NEG_INF, NEG_INF)
                     )
 
                     nb_nonblank = log_add(
-                        nb_nonblank,
-                        p_total + p
+                        nb_nonblank, p_total + p
                     )
 
-                    next_beams[new_prefix] = (
-                        nb_blank,
-                        nb_nonblank
-                    )
+                    next_beams[new_prefix] = (nb_blank, nb_nonblank)
 
-        # Keep only the beam_width most probable prefixes
+        # Retain only the most probable candidate prefixes
         beams = dict(
             sorted(
                 next_beams.items(),
-                key=lambda item: log_add(
-                    item[1][0],
-                    item[1][1]
-                ),
+                key=lambda item: log_add(item[1][0], item[1][1]),
                 reverse=True
             )[:beam_width]
         )
 
-    # Select the most probable decoded sequence
+    # Select the prefix with the highest total log probability
     best_prefix = max(
         beams.items(),
-        key=lambda item: log_add(
-            item[1][0],
-            item[1][1]
-        )
+        key=lambda item: log_add(item[1][0], item[1][1])
     )[0]
 
     return list(best_prefix)
 
-def compute_batch_per_from_log_probs_old(
-    log_probs,
-    output_lengths, # contains the lengths of the unpadded temporal lengths of each sample produced as output by the model
-    targets,
-    target_lengths,
-    blank_idx=0
-):
+
+def decode_phoneme_sequence(sequence: list[int],
+                            vocab_version: int) -> str:
     """
-    Compute PER statistics for one batch.
+    Convert phoneme indices into a space-separated phoneme string.
 
-    All GPU-to-CPU transfers are performed once per batch rather than
-    once per utterance.
+    Parameters
+    ----------
+    sequence : list[int]
+        Sequence of phoneme indices.
+
+    vocab_version : int
+        Phoneme vocabulary size (61 or 39).
+
+    Returns
+    -------
+    str
+        Space-separated sequence of phoneme symbols.
+
+    Raises
+    ------
+    ValueError
+        If vocab_version is neither 61 nor 39.
     """
-
-    # Argmax does not need gradients.
-    with torch.no_grad():
-        pred_ids_batch = torch.argmax(
-            log_probs.detach(),
-            dim=-1
-        )
-
-    # Transfer everything to CPU once.
-    pred_ids_batch = pred_ids_batch.cpu()
-    output_lengths = output_lengths.cpu().tolist()
-    targets = targets.detach().cpu().tolist()
-    target_lengths = target_lengths.cpu().tolist()
-
-    total_edit_distance = 0 # the edit distance of the whole batch
-    total_target_length = 0 # the target lengths of the whole batch
-    target_offset = 0 # target offset to be able to follow where the target of the next sample begins during iteration
-
-    for sample, (valid_sample_length, target_sample_phoneme_length) in enumerate(
-        zip(output_lengths, target_lengths)
-    ):
-        # Prediction is already on CPU.
-        pred_ids = pred_ids_batch[
-            sample, :valid_sample_length
-        ].tolist()
-
-        # collapse repeated phonemes and delete blanks from the prediction sequence
-        decoded_pred = ctc_greedy_decode(
-            pred_ids,
-            blank_idx=blank_idx
-        )
-
-        # define the target sequence of the current sample in the batch
-        target_seq = targets[
-            target_offset:
-            target_offset + target_sample_phoneme_length
-        ]
-
-        # update the target offset for the next sample
-        target_offset += target_sample_phoneme_length
-
-        # calculate the edit distance of the current sample (edit distance -> (S+D+I))
-        # dist = edit_distance( # own implementation
-        #    decoded_pred,
-        #    target_seq
-        #)
-
-        # use the optimized editdistance.eval() implementation for the Levenshtein distance
-        dist = editdistance.eval(
-            decoded_pred,
-            target_seq
-        )
-
-        # update the edit distance and target lengths values for the batch PER calculation
-        total_edit_distance += dist
-        total_target_length += target_sample_phoneme_length
-
-    # calculate the Batch per based on the sum of the edit distances and the sum of the target lengths
-    batch_per = (
-        total_edit_distance / total_target_length
-        if total_target_length > 0
-        else 0.0
-    )
-
-    return (
-        float(batch_per),
-        int(total_edit_distance),
-        int(total_target_length)
-    )
-
-import json
-
-
-def decode_phoneme_sequence(
-    sequence: list[int],
-    vocab_version: int
-) -> str:
 
     # Define vocabulary paths
     vocab_61_path = "/Users/atis/Desktop/MasterArbeit/Code/vocabulary/idx_to_phoneme_61.json"
     vocab_39_path = "/Users/atis/Desktop/MasterArbeit/Code/vocabulary/idx_to_phoneme_39.json"
 
-    # Select vocabulary
+    # Select the corresponding vocabulary
     if vocab_version == 61:
         vocab_path = vocab_61_path
 
@@ -1334,109 +1283,119 @@ def decode_phoneme_sequence(
     else:
         raise ValueError("vocab_version must be either 61 or 39.")
 
-    # Load vocabulary
+    # Load the vocabulary
     with open(vocab_path, "r", encoding="utf-8") as file:
-        vocabulary = json.load(file)
+        vocabulary: dict[str, str] = json.load(file)
 
-    # Convert phoneme indices to phoneme strings
+    # Convert phoneme indices to phoneme symbols
     decoded_phonemes = [
         vocabulary[str(index)]
         for index in sequence
     ]
 
-    # Join phonemes into a single string
+    # Return a space-separated phoneme sequence
     return " ".join(decoded_phonemes)
 
-def compute_batch_per_from_log_probs(log_probs,
-                                     output_lengths,
-                                     targets,
-                                     target_lengths,
+def compute_batch_per_from_log_probs(log_probs: torch.Tensor,
+                                     output_lengths: torch.Tensor,
+                                     targets: torch.Tensor,
+                                     target_lengths: torch.Tensor,
                                      decoder: CTCDecoder,
                                      use_vocab_conversion: bool,
-                                     phoneme_mapping: dict) -> list[float, int, int]:
+                                     phoneme_mapping: dict[str, list]) -> tuple[float, int, int]:
+    """
+    Calculate the batch Phoneme Error Rate (PER) from CTC-decoded
+    predictions, with optional 61-to-39 phoneme conversion.
 
-    # Decode the entire batch using the selected method
-    # log_probs: torch.Tensor - floating point, [B, T_subsampled, vocabulary_size], predicted log probability of every phoneme class at every output time step for every recording in the batch
-    # output_lengths: torch.tensor - integer, [B], the unpadded valid timesteps of each recordings AFTER THE SUBSAMPLING (if it was applied)
-    # predictions: list[list[int]] -> each element in the first list represent a recording in the batch
-    #                              -> each element in the second list represent a predicted phoneme index after the ctc decoding
+    Parameters
+    ----------
+    log_probs : torch.Tensor
+        Predicted log probabilities.
+        Shape [B, T_subsampled, vocabulary_size].
+
+    output_lengths : torch.Tensor
+        Valid output sequence lengths after subsampling.
+        Shape [B].
+
+    targets : torch.Tensor
+        Concatenated target phoneme indices.
+        Shape [sum(target_lengths)].
+
+    target_lengths : torch.Tensor
+        Length of each target sequence.
+        Shape [B].
+
+    decoder : CTCDecoder
+        CTC decoder used to decode model predictions.
+
+    use_vocab_conversion : bool
+        Whether to convert predictions and targets from the
+        61-phoneme vocabulary to the 39-phoneme vocabulary.
+
+    phoneme_mapping : dict[str, list]
+        Mapping between the 61-phoneme and 39-phoneme vocabularies.
+
+    Returns
+    -------
+    tuple[float, int, int]
+        1. element: batch_per
+                    Batch phoneme error rate as a ratio.
+
+        2. element: total_edit_distance
+                    Total number of phoneme errors in the batch.
+
+        3. element: total_target_length
+                    Total number of target phonemes in the batch
+                    after optional vocabulary conversion.
+    """
+
+    # Decode the entire batch into phoneme index sequences
     predictions = decoder(
         logits=log_probs,
         valid_output_lengths=output_lengths
     )
 
-    # Transfer target information to CPU and turn them into lists
-    targets = targets.detach().cpu().tolist() # e.g.: [12, 5, 8, 17, 3, 7, 11, 4, 9, 15, 21, 6] each element is a phoneme index
-    target_lengths = target_lengths.cpu().tolist() # e.g.: [4, 3, 5] each element is the length of a target sequence in the batch
+    # Transfer target information to CPU and convert to lists
+    targets_list: list[int] = targets.detach().cpu().tolist()
+    target_lengths_list: list[int] = target_lengths.cpu().tolist()
 
     total_edit_distance = 0
     total_target_length = 0
     target_offset = 0
 
-    for sample, current_target_length in enumerate(target_lengths):
+    for sample, current_target_length in enumerate(target_lengths_list):
 
-        # Retrieve decoded prediction for this recording
-        decoded_pred = predictions[sample] # e.g.: decoded_pred = [12, 5, 8, 17]
+        # Retrieve the decoded prediction for the current recording
+        decoded_pred = predictions[sample]
 
-        # Retrieve target phonemes for this recording
-        # e.g.: target_seq = [12, 5, 8, 17]
-        target_seq = targets[
-            target_offset:
-            target_offset + current_target_length
+        # Extract the corresponding target sequence
+        target_seq = targets_list[
+            target_offset:target_offset + current_target_length
         ]
 
+        # Advance the offset to the next target sequence
         target_offset += current_target_length
 
-        # ==========================================
-        # Convert both sequences to 39 phonemes
-        # ==========================================
-
-        # print("BEFORE DECODING:")
-        # print(f"pred: {decoded_pred}")
-        # print(f"{decode_phoneme_sequence(sequence=decoded_pred, vocab_version=61)}")
-        # print(f"target: {target_seq}")
-        # print(f"{decode_phoneme_sequence(sequence=target_seq, vocab_version=61)}\n")
-        #print("BEFORE DECODING:")
-        #print(f"pred: {decoded_pred}")
-        #print(f"{decode_phoneme_sequence(sequence=decoded_pred, vocab_version=61)}")
-        #print(f"target: {target_seq}")
-        #print(f"{decode_phoneme_sequence(sequence=target_seq, vocab_version=61)}\n")
-        
-
+        # Optionally convert both sequences to the 39-phoneme vocabulary
         if use_vocab_conversion:
-            decoded_pred = map_phonemes_61_to_39(phoneme_indices=decoded_pred,
-                                                 phoneme_mapping=phoneme_mapping)
+            decoded_pred = map_phonemes_61_to_39(
+                phoneme_indices=decoded_pred,
+                phoneme_mapping=phoneme_mapping
+            )
 
-            target_seq = map_phonemes_61_to_39(phoneme_indices=target_seq,
-                                               phoneme_mapping=phoneme_mapping)
+            target_seq = map_phonemes_61_to_39(
+                phoneme_indices=target_seq,
+                phoneme_mapping=phoneme_mapping
+            )
 
-        # print("AFTER DECODING:")
-        # print(f"decoded_pred: {decoded_pred}")
-        # print(f"{decode_phoneme_sequence(sequence=decoded_pred, vocab_version=39)}")
-        # print(f"decoded_target: {target_seq}")
-        # print(f"{decode_phoneme_sequence(sequence=target_seq, vocab_version=39)}")
-        # print("---------------------------")
-        # print("AFTER DECODING:")
-        # print(f"decoded_pred: {decoded_pred}")
-        # print(f"{decode_phoneme_sequence(sequence=decoded_pred, vocab_version=39)}")
-        # print(f"decoded_target: {target_seq}")
-        # print(f"{decode_phoneme_sequence(sequence=target_seq, vocab_version=39)}")
-        # print("---------------------------")
-        # input("Press Enter to continue...")
+        # Calculate the Levenshtein distance between phoneme sequences
+        dist = editdistance.eval(decoded_pred, target_seq)
 
-        # Calculate edit distance
-        # it uses phoneme indices, not the phonemes themselves
-        # dist: int, e.g.: 4
-        dist = editdistance.eval(
-            decoded_pred,
-            target_seq
-        )
-
-        # accumulate the edit distance and the target length for calculating the
-        # PER across the whole dataset
+        # Accumulate phoneme errors and target lengths
         total_edit_distance += dist
         total_target_length += len(target_seq)
 
+    # Calculate the batch PER and avoid division by zero
     batch_per = (
         total_edit_distance / total_target_length
         if total_target_length > 0
@@ -1450,7 +1409,24 @@ def compute_batch_per_from_log_probs(log_probs,
     )
 
 
-def log_message(msg, file_handle):
+def log_message(msg: str,
+                file_handle: TextIO) -> None:
+    """
+    Print a message to the console and write it to a log file.
+
+    Parameters
+    ----------
+    msg : str
+        Message to be logged.
+
+    file_handle : TextIO
+        Open file handle used for logging.
+
+    Returns
+    -------
+    None
+    """
+
     print(msg)
     file_handle.write(msg + "\n")
 
@@ -1495,3 +1471,1620 @@ def sweep(current_scale: int,
                 results.append([next_scale, *remaining])
 
         return results
+
+
+def print_cuda_memory(stage: str,
+                      device: torch.device | str) -> None:
+    """
+    Print CUDA memory usage at a specific execution point.
+
+    Parameters
+    ----------
+    stage : str
+        Description of the current execution stage.
+
+    device : torch.device | str
+        Device to monitor. Non-CUDA devices are ignored.
+
+    Returns
+    -------
+    None
+    """
+
+    device = torch.device(device)
+
+    # Skip memory monitoring for non-CUDA devices
+    if device.type != "cuda":
+        return
+
+    # Wait for pending CUDA operations to complete
+    torch.cuda.synchronize(device)
+
+    # Conversion factor from bytes to MiB
+    mib = 1024 ** 2
+
+    # Retrieve PyTorch memory statistics
+    allocated = torch.cuda.memory_allocated(device) / mib
+    reserved = torch.cuda.memory_reserved(device) / mib
+    peak = torch.cuda.max_memory_allocated(device) / mib
+
+    # Retrieve device-wide memory statistics
+    free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+
+    free = free_bytes / mib
+    total = total_bytes / mib
+
+    # Print formatted CUDA memory statistics
+    print(
+        f"[CUDA] {stage:<30} | "
+        f"Allocated: {allocated:9.1f} MiB | "
+        f"Reserved: {reserved:9.1f} MiB | "
+        f"Peak: {peak:9.1f} MiB | "
+        f"Free: {free:9.1f} MiB | "
+        f"Total: {total:9.1f} MiB",
+        flush=True
+    )
+
+def train_one_batch(X_train: torch.Tensor,
+                    X_train_length: torch.Tensor,
+                    y_train: torch.Tensor,
+                    y_train_length: torch.Tensor,
+                    device: torch.device | str,
+                    ssm_model: torch.nn.Module,
+                    loss_fn: torch.nn.CTCLoss,
+                    true_train_batch_loss: float,
+                    debug_memory: bool = False,
+                    augmentation: Callable[[torch.Tensor], torch.Tensor] | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, torch.Tensor]:
+    """
+    Perform a training forward pass and calculate the CTC loss.
+    Backward propagation and optimizer updates are excluded.
+
+    Parameters
+    ----------
+    X_train : torch.Tensor
+        Padded input features with shape [B, T, input_dim].
+
+    X_train_length : torch.Tensor
+        Original valid input lengths with shape [B].
+
+    y_train : torch.Tensor
+        Concatenated target phoneme indices.
+        Shape [sum(y_train_length)].
+
+    y_train_length : torch.Tensor
+        Length of each target sequence with shape [B].
+
+    device : torch.device | str
+        Device on which the computation is performed.
+
+    ssm_model : torch.nn.Module
+        SSM model providing forward() and get_output_lengths().
+
+    loss_fn : torch.nn.CTCLoss
+        CTC loss function.
+
+    true_train_batch_loss : float
+        Accumulated sample-weighted training loss.
+
+    debug_memory : bool, optional
+        Whether to print CUDA memory statistics. Defaults to False.
+
+    augmentation : Callable[[torch.Tensor], torch.Tensor] | None, optional
+        Optional input augmentation function. Defaults to None.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, torch.Tensor]
+        1. element: log_probs
+                    Shape [B, T_subsampled, vocabulary_size]
+
+        2. element: X_train_length
+                    Valid output lengths after subsampling.
+                    Shape [B]
+
+        3. element: log_probs_ctc
+                    Shape [T_subsampled, B, vocabulary_size]
+
+        4. element: true_train_batch_loss
+                    Updated sample-weighted accumulated loss.
+
+        5. element: loss
+                    Scalar CTC loss tensor retaining its computation
+                    graph for subsequent backward propagation.
+    """
+
+    device = torch.device(device)
+
+    def debug(stage: str) -> None:
+        """Print CUDA memory statistics if debugging is enabled."""
+        if debug_memory:
+            print_cuda_memory(stage, device)
+
+    # Initialize CUDA memory debugging
+    if debug_memory and device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+        print("\n========== BATCH INFORMATION ==========")
+        print("Input shape:", tuple(X_train.shape))
+        print("Input dtype:", X_train.dtype)
+        print("Input device:", X_train.device)
+
+        print(
+            "Input tensor size:",
+            f"{X_train.numel() * X_train.element_size() / 1024**2:.2f} MiB"
+        )
+
+        print("Valid lengths:", X_train_length.tolist())
+
+        debug("0. Before CUDA transfer")
+
+    # 1. Transfer input features and targets to the selected device
+    X_train = X_train.to(device)
+    y_train = y_train.to(device)
+
+    debug("1. After CUDA transfer")
+
+    # 2. Apply optional input augmentation
+    if augmentation is not None:
+        X_train = augmentation(X_train)
+
+        # Create a mask identifying valid time steps
+        time_indices = torch.arange(
+            X_train.shape[1],
+            device=X_train.device
+        )
+
+        valid_mask = (
+            time_indices.unsqueeze(0)
+            < X_train_length.to(X_train.device).unsqueeze(1)
+        )
+
+        # Restore zero padding after augmentation
+        X_train = X_train * valid_mask.unsqueeze(-1)
+
+    # Perform the model forward pass
+    logits = ssm_model(X_train)
+
+    debug("2. After SSM forward")
+
+    if debug_memory:
+        print("Logits shape:", tuple(logits.shape))
+        print(
+            "Logits tensor size:",
+            f"{logits.numel() * logits.element_size() / 1024**2:.2f} MiB"
+        )
+
+    # Calculate valid output lengths after model subsampling
+    X_train_length = ssm_model.get_output_lengths(
+        input_lengths=X_train_length
+    )
+
+    # 3. Convert logits to log probabilities
+    log_probs = logits.log_softmax(dim=-1)
+
+    debug("3. After log_softmax")
+
+    # 4. Rearrange dimensions for CTC loss
+    # [B, T_subsampled, C] -> [T_subsampled, B, C]
+    log_probs_ctc = log_probs.transpose(0, 1)
+
+    debug("4. After transpose")
+
+    # 5. Check log probabilities for NaN and infinite values
+    check_finite_tensor(log_probs, "log_probs")
+
+    debug("5. After finite check")
+
+    # 6. Calculate CTC loss
+    loss = loss_fn(
+        log_probs_ctc,
+        y_train,
+        X_train_length,
+        y_train_length
+    )
+
+    debug("6. After CTC loss")
+
+    # 7. Check loss for NaN and infinite values
+    check_finite_tensor(loss, "loss")
+
+    debug("7. After loss check")
+
+    # 8. Accumulate sample-weighted training loss
+    true_train_batch_loss += loss.item() * len(X_train)
+
+    debug("8. Before return")
+
+    return (
+        log_probs,
+        X_train_length,
+        log_probs_ctc,
+        true_train_batch_loss,
+        loss
+    )
+
+
+def evaluate_one_batch(X_val: torch.Tensor,
+                       X_val_length: torch.Tensor,
+                       y_val: torch.Tensor,
+                       y_val_length: torch.Tensor,
+                       device: torch.device | str,
+                       ssm_model: torch.nn.Module,
+                       loss_fn: torch.nn.CTCLoss,
+                       true_val_batch_loss: float,
+                       test_subsampling: bool = False,
+                       upsampler: Upsampler | None = None,
+                       upsampling_factor: int = 1) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, torch.Tensor]:
+    """
+    Evaluate a validation batch and calculate the CTC loss,
+    with optional output sequence upsampling.
+
+    Parameters
+    ----------
+    X_val : torch.Tensor
+        Padded input features with shape [B, T, input_dim].
+
+    X_val_length : torch.Tensor
+        Original valid input lengths with shape [B].
+
+    y_val : torch.Tensor
+        Concatenated target phoneme indices.
+        Shape [sum(y_val_length)].
+
+    y_val_length : torch.Tensor
+        Length of each target sequence with shape [B].
+
+    device : torch.device | str
+        Device on which the computation is performed.
+
+    ssm_model : torch.nn.Module
+        SSM model providing forward() and get_output_lengths().
+
+    loss_fn : torch.nn.CTCLoss
+        CTC loss function.
+
+    true_val_batch_loss : float
+        Accumulated sample-weighted validation loss.
+
+    test_subsampling : bool, optional
+        Currently unused. Defaults to False.
+
+    upsampler : Upsampler | None, optional
+        Upsampler used to increase the temporal resolution
+        of the model output. Defaults to None.
+
+    upsampling_factor : int, optional
+        Factor by which the output sequence is upsampled.
+        Defaults to 1 (no upsampling).
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, torch.Tensor]
+        1. element: log_probs
+                    Shape [B, T_out, vocabulary_size]
+
+        2. element: log_probs_ctc
+                    Shape [T_out, B, vocabulary_size]
+
+        3. element: valid_output_lengths
+                    Valid output lengths after optional upsampling.
+                    Shape [B]
+
+        4. element: true_val_batch_loss
+                    Updated sample-weighted accumulated loss.
+
+        5. element: loss
+                    Scalar CTC loss tensor.
+    """
+
+    # Transfer input features and targets to the selected device
+    X_val = X_val.to(device)
+    y_val = y_val.to(device)
+
+    # Perform the model forward pass
+    logits = ssm_model(X_val)
+
+    # Convert logits to log probabilities
+    log_probs = logits.log_softmax(dim=-1)
+
+    # Calculate valid output lengths after model subsampling
+    valid_output_lengths = ssm_model.get_output_lengths(
+        input_lengths=X_val_length
+    )
+
+    # Optionally upsample log probabilities and valid output lengths
+    if upsampler is not None and upsampling_factor > 1:
+        log_probs, valid_output_lengths = upsampler(
+            log_probs=log_probs,
+            valid_output_lengths=valid_output_lengths,
+            factor=upsampling_factor
+        )
+
+    # Rearrange dimensions for CTC loss
+    # [B, T_out, C] -> [T_out, B, C]
+    log_probs_ctc = log_probs.transpose(0, 1)
+
+    # Calculate CTC loss
+    loss = loss_fn(
+        log_probs_ctc,
+        y_val,
+        valid_output_lengths,
+        y_val_length
+    )
+
+    # Accumulate sample-weighted validation loss
+    true_val_batch_loss += loss.item() * len(X_val)
+
+    return (
+        log_probs,
+        log_probs_ctc,
+        valid_output_lengths,
+        true_val_batch_loss,
+        loss
+    )
+
+def calculate_and_update_epoch_loss(true_batch_loss: float,
+                                    dataset: torch.utils.data.Dataset,
+                                    epoch_losses_list: list[float]) -> float:
+    """
+    Calculate the average epoch loss and append it to the loss history.
+
+    Parameters
+    ----------
+    true_batch_loss : float
+        Accumulated sample-weighted loss across all batches.
+
+    dataset : torch.utils.data.Dataset
+        Dataset used during the epoch.
+
+    epoch_losses_list : list[float]
+        List storing the calculated epoch losses.
+
+    Returns
+    -------
+    float
+        Average loss per sample for the current epoch.
+    """
+
+    # Calculate the average loss per sample
+    epoch_loss = true_batch_loss / len(dataset)
+
+    # Update the epoch loss history
+    epoch_losses_list.append(epoch_loss)
+
+    return epoch_loss
+
+
+def stop_early(use_early_stopping: bool,
+               best_epoch: int,
+               best_val_loss: float,
+               epoch_val_loss: float,
+               early_stopping_min_delta: float,
+               epoch: int,
+               epochs_without_improvement: int,
+               early_stopping_patience: int,
+               ssm_model: torch.nn.Module,
+               best_model_path: str | Path,
+               log_file_loss_and_PER: TextIO) -> tuple[float, int, int, bool]:
+    """
+    Evaluate the early stopping condition and save the best model
+    checkpoint when sufficient validation improvement is achieved.
+
+    Parameters
+    ----------
+    use_early_stopping : bool
+        Whether early stopping is enabled.
+
+    best_epoch : int
+        Epoch index of the best recorded model.
+
+    best_val_loss : float
+        Best recorded validation loss.
+
+    epoch_val_loss : float
+        Validation loss of the current epoch.
+
+    early_stopping_min_delta : float
+        Minimum required decrease in validation loss to qualify
+        as a sufficient improvement.
+
+    epoch : int
+        Current epoch index (zero-based).
+
+    epochs_without_improvement : int
+        Number of consecutive epochs without sufficient improvement.
+
+    early_stopping_patience : int
+        Maximum number of consecutive epochs without sufficient
+        improvement before stopping training.
+
+    ssm_model : torch.nn.Module
+        Model whose parameters are saved upon improvement.
+
+    best_model_path : str | Path
+        Destination path of the best model checkpoint.
+
+    log_file_loss_and_PER : TextIO
+        Open file handle used for logging training information.
+
+    Returns
+    -------
+    tuple[float, int, int, bool]
+        1. element: best_val_loss
+                    Updated best validation loss.
+
+        2. element: best_epoch
+                    Updated best epoch index.
+
+        3. element: epochs_without_improvement
+                    Updated number of epochs without improvement.
+
+        4. element: should_stop_early
+                    Whether training should be terminated.
+    """
+
+    should_stop_early = False
+
+    if use_early_stopping:
+
+        # Calculate the improvement in validation loss
+        improvement = best_val_loss - epoch_val_loss
+
+        if improvement > early_stopping_min_delta:
+
+            # Update the best model statistics
+            best_val_loss = epoch_val_loss
+            best_epoch = epoch
+            epochs_without_improvement = 0
+
+            # Save the best model checkpoint
+            torch.save(
+                ssm_model.state_dict(),
+                best_model_path
+            )
+
+            log_message(
+                f"Validation loss improved to {best_val_loss:.6f}. "
+                f"Best model saved at epoch {epoch + 1}.",
+                log_file_loss_and_PER
+            )
+
+        else:
+
+            # Increment the counter for insufficient improvement
+            epochs_without_improvement += 1
+
+            log_message(
+                f"No sufficient validation improvement for "
+                f"{epochs_without_improvement}/{early_stopping_patience} epochs.",
+                log_file_loss_and_PER
+            )
+
+            # Stop training once the patience threshold is reached
+            if epochs_without_improvement >= early_stopping_patience:
+                should_stop_early = True
+
+    return (
+        best_val_loss,
+        best_epoch,
+        epochs_without_improvement,
+        should_stop_early
+    )
+
+def log_epoch_info(
+    compute_per: bool,
+    epoch: int,
+    epoch_per_calc_division: int,
+    log_file_loss_and_PER: TextIO,
+    epoch_train_loss: float,
+    epoch_train_per: float | None,
+    epoch_val_loss: float,
+    epoch_val_per: float | None
+) -> None:
+    """
+    Log training and validation losses and optionally the phoneme
+    error rates (PER) for the current epoch.
+
+    Parameters
+    ----------
+    compute_per : bool
+        Whether PER calculation is enabled.
+
+    epoch : int
+        Current epoch index (zero-based).
+
+    epoch_per_calc_division : int
+        Interval in epochs at which PER is calculated and logged.
+
+    log_file_loss_and_PER : TextIO
+        Open file handle used for logging training information.
+
+    epoch_train_loss : float
+        Average training loss for the current epoch.
+
+    epoch_train_per : float | None
+        Training PER as a ratio, if calculated.
+
+    epoch_val_loss : float
+        Average validation loss for the current epoch.
+
+    epoch_val_per : float | None
+        Validation PER as a ratio, if calculated.
+
+    Returns
+    -------
+    None
+    """
+
+    separator = "-" * 103
+
+    log_message(separator, log_file_loss_and_PER)
+
+    # Log PER during the first epoch and at the specified interval
+    if compute_per and (
+        epoch == 0 or (epoch + 1) % epoch_per_calc_division == 0
+    ):
+        log_message(
+            f"Epoch: {epoch + 1} | "
+            f"Training loss: {epoch_train_loss:.6f} | "
+            f"Training PER: {epoch_train_per * 100:.2f}%",
+            log_file_loss_and_PER
+        )
+
+        log_message(
+            f"Epoch: {epoch + 1} | "
+            f"Validation loss: {epoch_val_loss:.6f} | "
+            f"Validation PER: {epoch_val_per * 100:.2f}%",
+            log_file_loss_and_PER
+        )
+
+    # Otherwise, log only the training and validation losses
+    else:
+        log_message(
+            f"Epoch: {epoch + 1} | "
+            f"Training loss: {epoch_train_loss:.6f}",
+            log_file_loss_and_PER
+        )
+
+        log_message(
+            f"Epoch: {epoch + 1} | "
+            f"Validation loss: {epoch_val_loss:.6f}",
+            log_file_loss_and_PER
+        )
+
+    log_message(separator, log_file_loss_and_PER)
+
+
+def log_early_stopping(epoch: int,
+                       best_epoch: int,
+                       best_val_loss: float,
+                       log_file_loss_and_PER: TextIO,
+                       log_file_predictions: TextIO) -> None:
+    """
+    Log early stopping information and the best recorded epoch.
+
+    Parameters
+    ----------
+    epoch : int
+        Epoch index at which early stopping was triggered (zero-based).
+
+    best_epoch : int
+        Epoch index of the best saved model (zero-based).
+
+    best_val_loss : float
+        Validation loss of the best saved model.
+
+    log_file_loss_and_PER : TextIO
+        Open file handle for logging loss and PER information.
+
+    log_file_predictions : TextIO
+        Open file handle for logging model predictions.
+
+    Returns
+    -------
+    None
+    """
+
+    # Log early stopping information and best validation loss
+    log_message(
+        f"Early stopping triggered after epoch {epoch + 1}. "
+        f"Best epoch was {best_epoch + 1} "
+        f"with validation loss {best_val_loss:.6f}.",
+        log_file_loss_and_PER
+    )
+
+    # Log early stopping information in the predictions file
+    log_message(
+        f"Early stopping triggered after epoch {epoch + 1}. "
+        f"Best epoch was {best_epoch + 1}.",
+        log_file_predictions
+    )
+
+def restore_best_model(best_model_path: str | Path,
+                       device: torch.device | str,
+                       ssm_model: torch.nn.Module,
+                       best_epoch: int,
+                       best_val_loss: float) -> None:
+    """
+    Restore the model parameters from the best saved checkpoint.
+
+    Parameters
+    ----------
+    best_model_path : str | Path
+        Path to the saved model checkpoint.
+
+    device : torch.device | str
+        Device onto which the checkpoint tensors are loaded.
+
+    ssm_model : torch.nn.Module
+        Model whose parameters are restored.
+
+    best_epoch : int
+        Epoch index of the best saved model (zero-based).
+
+    best_val_loss : float
+        Validation loss of the best saved model.
+
+    Returns
+    -------
+    None
+    """
+
+    # Load the saved model state dictionary
+    best_state_dict = torch.load(
+        best_model_path,
+        map_location=device
+    )
+
+    # Restore the model parameters
+    ssm_model.load_state_dict(best_state_dict)
+
+    # Report the restored model's validation performance
+    print(
+        f"Best model restored from epoch {best_epoch + 1} "
+        f"with validation loss {best_val_loss:.6f}"
+    )
+
+def create_checkpoint(epoch: int,
+                      use_scheduler: bool,
+                      train_epoch_losses: list[float],
+                      val_epoch_losses: list[float],
+                      train_epoch_PERs: list[float],
+                      val_epoch_PERs: list[float],
+                      ssm_model: torch.nn.Module,
+                      optimizer: torch.optim.Optimizer,
+                      scheduler: torch.optim.lr_scheduler.LRScheduler | torch.optim.lr_scheduler.ReduceLROnPlateau | None,
+                      best_val_loss: float,
+                      best_epoch: int,
+                      epochs_without_improvement: int) -> None:
+    """
+    Save a training checkpoint containing the model state, training
+    history, optimizer, scheduler and early stopping information.
+
+    Parameters
+    ----------
+    epoch : int
+        Current epoch index (zero-based).
+
+    use_scheduler : bool
+        Whether a learning rate scheduler is used.
+
+    train_epoch_losses : list[float]
+        Training loss history.
+
+    val_epoch_losses : list[float]
+        Validation loss history.
+
+    train_epoch_PERs : list[float]
+        Training phoneme error rate history.
+
+    val_epoch_PERs : list[float]
+        Validation phoneme error rate history.
+
+    ssm_model : torch.nn.Module
+        Model whose state dictionary is saved.
+
+    optimizer : torch.optim.Optimizer
+        Optimizer whose state dictionary is saved.
+
+    scheduler : LRScheduler | ReduceLROnPlateau | None
+        Learning rate scheduler whose state dictionary is saved,
+        if enabled.
+
+    best_val_loss : float
+        Best recorded validation loss.
+
+    best_epoch : int
+        Epoch index of the best saved model (zero-based).
+
+    epochs_without_improvement : int
+        Number of consecutive epochs without sufficient improvement.
+
+    Returns
+    -------
+    None
+    """
+
+    checkpoint = {
+        # Current training progress
+        "epoch": epoch,
+
+        # Model, optimizer and scheduler states
+        "model_state_dict": ssm_model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": (
+            scheduler.state_dict() if use_scheduler else None
+        ),
+
+        # Training and validation history
+        "train_epoch_losses": train_epoch_losses,
+        "val_epoch_losses": val_epoch_losses,
+        "train_epoch_PERs": train_epoch_PERs,
+        "val_epoch_PERs": val_epoch_PERs,
+
+        # Early stopping state
+        "best_val_loss": best_val_loss,
+        "best_epoch": best_epoch,
+        "epochs_without_improvement": epochs_without_improvement
+    }
+
+    # Save the checkpoint to disk
+    torch.save(checkpoint, "checkpoint.pt")
+
+def log_training_time(training_start_time: float,
+                      log_file_loss_and_PER: TextIO,
+                      log_file_predictions: TextIO) -> str:
+    """
+    Calculate and log the total training and validation time.
+
+    Parameters
+    ----------
+    training_start_time : float
+        Training start timestamp in seconds, obtained using time.time().
+
+    log_file_loss_and_PER : TextIO
+        Open file handle for logging loss and PER information.
+
+    log_file_predictions : TextIO
+        Open file handle for logging model predictions.
+
+    Returns
+    -------
+    str
+        Formatted elapsed time in hours and minutes.
+    """
+
+    # Calculate the total elapsed time in seconds
+    training_end_time = time.time()
+    elapsed_seconds = training_end_time - training_start_time
+
+    # Convert elapsed time to hours and minutes
+    hours = int(elapsed_seconds // 3600)
+    minutes = int((elapsed_seconds % 3600) // 60)
+
+    # Format the elapsed time
+    if hours > 0:
+        elapsed_time_str = f"{hours} hours {minutes} minutes"
+    else:
+        elapsed_time_str = f"{minutes} minutes"
+
+    # Construct the log message
+    message = (
+        f"Total training and validation time is: {elapsed_time_str}"
+    )
+
+    # Write the elapsed time to both log files
+    log_message(message, log_file_loss_and_PER)
+    log_message(message, log_file_predictions)
+
+    return elapsed_time_str
+
+def qualitative_predictions(epoch: int,
+                            predict_every_epoch: int,
+                            ssm_model: torch.nn.Module,
+                            log_file_predictions: TextIO,
+                            val_dataloader: torch.utils.data.DataLoader,
+                            device: torch.device | str,
+                            idx_to_phoneme_vocab: dict[int, str],
+                            blank_idx: int,
+                            decoder: CTCDecoder) -> None:
+    """
+    Periodically decode and log predicted and target phoneme sequences
+    from a validation batch for qualitative evaluation.
+
+    Parameters
+    ----------
+    epoch : int
+        Current epoch index (zero-based).
+
+    predict_every_epoch : int
+        Interval in epochs at which qualitative predictions are logged.
+
+    ssm_model : torch.nn.Module
+        SSM model providing forward() and get_output_lengths().
+
+    log_file_predictions : TextIO
+        Open file handle for logging model predictions.
+
+    val_dataloader : torch.utils.data.DataLoader
+        DataLoader providing validation batches.
+
+    device : torch.device | str
+        Device on which inference is performed.
+
+    idx_to_phoneme_vocab : dict[int, str]
+        Mapping from phoneme indices to phoneme symbols.
+
+    blank_idx : int
+        CTC blank token index. Currently unused.
+
+    decoder : CTCDecoder
+        CTC decoder used to decode model predictions.
+
+    Returns
+    -------
+    None
+    """
+
+    if (epoch + 1) % predict_every_epoch == 0:
+
+        log_message(
+            f"########## QUALITATIVE VALIDATION CHECK "
+            f"AFTER EPOCH {epoch + 1} ##########",
+            log_file_predictions
+        )
+
+        # Switch the model to evaluation mode
+        ssm_model.eval()
+
+        with torch.inference_mode():
+
+            # Retrieve one batch from the validation DataLoader
+            X_obs, X_obs_length, y_obs, y_obs_length = next(
+                iter(val_dataloader)
+            )
+
+            # Transfer input features and targets to the selected device
+            X_obs = X_obs.to(device)
+            y_obs = y_obs.to(device)
+
+            # Perform the forward pass and calculate log probabilities
+            logits_obs = ssm_model(X_obs)
+            log_probs_obs = logits_obs.log_softmax(dim=-1)
+
+            # Calculate valid output lengths after model subsampling
+            valid_output_lengths = ssm_model.get_output_lengths(
+                input_lengths=X_obs_length
+            )
+
+            # Decode predictions and targets into phoneme sequences
+            decoded_examples = decode_batch_to_phonemes(
+                log_probs=log_probs_obs,
+                input_lengths=valid_output_lengths,
+                targets=y_obs,
+                target_lengths=y_obs_length,
+                idx_to_phoneme=idx_to_phoneme_vocab,
+                decoder=decoder
+            )
+
+            # Log up to five prediction-target pairs
+            for i in range(min(5, len(decoded_examples))):
+                pred_phonemes, tgt_phonemes = decoded_examples[i]
+
+                log_message(
+                    f"Example {i + 1}",
+                    log_file_predictions
+                )
+
+                log_message(
+                    f"PRED: {' '.join(pred_phonemes)}",
+                    log_file_predictions
+                )
+
+                log_message(
+                    f"TGT : {' '.join(tgt_phonemes)}",
+                    log_file_predictions
+                )
+
+                log_message("-" * 50, log_file_predictions)
+
+def apply_scheduler(scheduler_type: str,
+                    scheduler: torch.optim.lr_scheduler.StepLR
+                            | torch.optim.lr_scheduler.ReduceLROnPlateau,
+                    epoch_val_loss: float,
+                    optimizer: torch.optim.Optimizer) -> None:
+    """
+    Update the learning rate using the selected scheduler.
+
+    Parameters
+    ----------
+    scheduler_type : str
+        Scheduler type ("StepLR" or "ReduceLROnPlateau").
+
+    scheduler : StepLR | ReduceLROnPlateau
+        Learning rate scheduler instance.
+
+    epoch_val_loss : float
+        Validation loss used by ReduceLROnPlateau.
+
+    optimizer : torch.optim.Optimizer
+        Optimizer whose learning rate is updated.
+
+    Returns
+    -------
+    None
+    """
+
+    # Update the learning rate according to the scheduler type
+    if scheduler_type == "StepLR":
+        scheduler.step()
+
+    elif scheduler_type == "ReduceLROnPlateau":
+        scheduler.step(epoch_val_loss)
+
+    # Print the current learning rate of the first parameter group
+    print("LR:", optimizer.param_groups[0]["lr"])
+
+def calculate_PER_for_batch(log_probs: torch.Tensor,
+                            X_length: torch.Tensor,
+                            y: torch.Tensor,
+                            y_length: torch.Tensor,
+                            total_edit_distance: int,
+                            total_target_length: int,
+                            decoder: CTCDecoder,
+                            use_vocab_conversion: bool = False,
+                            phoneme_mapping: dict[str, list] | None = None) -> tuple[float, int, int]:
+    """
+    Calculate the batch PER and update the cumulative phoneme error
+    statistics for the current epoch.
+
+    Parameters
+    ----------
+    log_probs : torch.Tensor
+        Predicted log probabilities.
+        Shape [B, T_subsampled, vocabulary_size].
+
+    X_length : torch.Tensor
+        Valid output lengths after subsampling.
+        Shape [B].
+
+    y : torch.Tensor
+        Concatenated target phoneme indices.
+        Shape [sum(y_length)].
+
+    y_length : torch.Tensor
+        Length of each target sequence.
+        Shape [B].
+
+    total_edit_distance : int
+        Accumulated edit distance across previous batches.
+
+    total_target_length : int
+        Accumulated target phoneme count across previous batches.
+
+    decoder : CTCDecoder
+        CTC decoder used to decode model predictions.
+
+    use_vocab_conversion : bool, optional
+        Whether to convert sequences from the 61-phoneme vocabulary
+        to the 39-phoneme vocabulary. Defaults to False.
+
+    phoneme_mapping : dict[str, list] | None, optional
+        Mapping between the 61-phoneme and 39-phoneme vocabularies.
+        Required when vocabulary conversion is enabled.
+
+    Returns
+    -------
+    tuple[float, int, int]
+        1. element: batch_per
+                    Phoneme error rate of the current batch as a ratio.
+
+        2. element: total_edit_distance
+                    Updated cumulative edit distance.
+
+        3. element: total_target_length
+                    Updated cumulative target phoneme count.
+    """
+
+    # Calculate batch-level PER and phoneme error statistics
+    batch_per, batch_edits, batch_targets = compute_batch_per_from_log_probs(
+        log_probs=log_probs,
+        output_lengths=X_length,
+        targets=y,
+        target_lengths=y_length,
+        decoder=decoder,
+        use_vocab_conversion=use_vocab_conversion,
+        phoneme_mapping=phoneme_mapping
+    )
+
+    # Update cumulative phoneme error statistics
+    total_edit_distance += batch_edits
+    total_target_length += batch_targets
+
+    return (
+        batch_per,
+        total_edit_distance,
+        total_target_length
+    )
+
+def log_batch_loss_and_PER(batch: int,
+                           compute_per: bool,
+                           epoch: int,
+                           epoch_per_calc_division: int,
+                           dataloader_obj: torch.utils.data.DataLoader,
+                           loss: torch.Tensor,
+                           batch_per: float | None,
+                           log_file_loss_and_PER: TextIO,
+                           phase: str,
+                           learning_rates: tuple[float, float] | None = None,
+                           cosanneal_warmup_steps: int | None = None) -> None:
+    """
+    Log batch loss, optional PER, learning rates and scheduler phase.
+
+    Parameters
+    ----------
+    batch : int
+        Current batch index (zero-based).
+
+    compute_per : bool
+        Whether PER calculation is enabled.
+
+    epoch : int
+        Current epoch index (zero-based).
+
+    epoch_per_calc_division : int
+        Interval in epochs at which PER is calculated and logged.
+
+    dataloader_obj : torch.utils.data.DataLoader
+        DataLoader used to determine the total number of batches.
+
+    loss : torch.Tensor
+        Scalar loss tensor of the current batch.
+
+    batch_per : float | None
+        Batch phoneme error rate as a ratio, if calculated.
+
+    log_file_loss_and_PER : TextIO
+        Open file handle for logging loss and PER information.
+
+    phase : str
+        Current execution phase (e.g. "Training" or "Validation").
+
+    learning_rates : tuple[float, float] | None, optional
+        Learning rates of the SSM and other parameter groups,
+        respectively. Defaults to None.
+
+    cosanneal_warmup_steps : int | None, optional
+        Number of warmup steps before cosine annealing begins.
+        Defaults to None.
+
+    Returns
+    -------
+    None
+    """
+
+    # Construct the common batch log message
+    print_str = (
+        f"{phase} batch: {batch + 1}/{len(dataloader_obj)} | "
+        f"Batch loss: {loss.item():.4f}"
+    )
+
+    # Append PER if calculated for the current epoch
+    if compute_per and (
+        epoch == 0 or (epoch + 1) % epoch_per_calc_division == 0
+    ):
+        if batch_per is not None:
+            print_str += f" | Batch PER: {batch_per * 100:.2f}%"
+
+    # Append the scheduler phase if warmup information is provided
+    if learning_rates is not None:
+
+        if cosanneal_warmup_steps is not None:
+            scheduler_phase = (
+                "Warmup" if batch < cosanneal_warmup_steps else "Cosine"
+            )
+
+            print_str += f" | Phase: {scheduler_phase}"
+
+        # Append learning rates for both parameter groups
+        print_str += (
+            f" | SSM LR: {learning_rates[0]:.8f}"
+            f" | Other LR: {learning_rates[1]:.8f}"
+        )
+
+    # Print and write the batch information to the log file
+    log_message(print_str, log_file_loss_and_PER)
+
+
+def check_gradients_for_inf(ssm_model: torch.nn.Module) -> None:
+    """
+    Check model gradients for NaN and infinite values before clipping.
+
+    Parameters
+    ----------
+    ssm_model : torch.nn.Module
+        Model whose gradients are checked.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    RuntimeError
+        If any model parameter contains non-finite gradient values.
+    """
+
+    # Iterate over all named model parameters
+    for name, param in ssm_model.named_parameters():
+
+        # Skip parameters without computed gradients
+        if param.grad is None:
+            continue
+
+        # Check whether all gradient values are finite
+        if not torch.isfinite(param.grad).all():
+
+            # Count NaN and infinite gradient values
+            num_nan = torch.isnan(param.grad).sum().item()
+            num_inf = torch.isinf(param.grad).sum().item()
+
+            raise RuntimeError(
+                f"NON-FINITE GRADIENT BEFORE CLIPPING: "
+                f"{name} | NaNs={num_nan} | Infs={num_inf}"
+            )
+
+def check_finite_tensor(tensor: torch.Tensor,
+                        name: str) -> None:
+    """
+    Check whether a tensor contains NaN or infinite values.
+
+    Parameters
+    ----------
+    tensor : torch.Tensor
+        Tensor to be checked.
+
+    name : str
+        Descriptive tensor name used in the error message.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    RuntimeError
+        If the tensor contains non-finite values.
+    """
+
+    # Check whether all tensor elements are finite
+    if not torch.isfinite(tensor).all():
+        raise RuntimeError(
+            f"Non-finite values detected in {name}. "
+            f"min={tensor.nan_to_num().min().item():.4f}, "
+            f"max={tensor.nan_to_num().max().item():.4f}"
+        )
+def save_test_results_to_csv(test_results: list[dict[str, Any]],
+                             test_save_path: str,
+                             upsampling_factor: int) -> None:
+    """
+    Saves the testing results of all evaluated step-scale configurations
+    to a CSV file.
+
+    Each dictionary in test_results represents one evaluated configuration
+    and becomes one row in the CSV file.
+
+    Parameters:
+    -----------
+    test_results (list[dict[str, Any]]):
+        List containing the testing results of all step-scale
+        configurations. Each dictionary contains the configuration,
+        CTC loss, PER, and optionally computational metrics.
+
+    test_save_path (str):
+        Directory where the CSV file should be saved.
+
+    Returns:
+    --------
+        None
+    """
+
+    # Create the directory if necessary
+    os.makedirs(test_save_path, exist_ok=True)
+
+    # Convert the results list into a DataFrame
+    df_test = pd.DataFrame(test_results)
+
+    # Define output file path
+    csv_path = os.path.join(
+        test_save_path,
+        f"test_results_upsampling_{upsampling_factor}.csv",
+    )
+
+    # Save results
+    df_test.to_csv(
+        csv_path,
+        index=False
+    )
+
+def calculate_test_dataset_metrics(true_val_batch_loss: float,
+                                   val_dataloader: torch.utils.data.DataLoader,
+                                   total_edit_distance: int,
+                                   total_target_length: int) -> tuple[float, float]:
+    """
+    Calculate the average dataset loss and overall phoneme error rate.
+
+    Parameters
+    ----------
+    true_val_batch_loss : float
+        Accumulated sample-weighted loss across all batches.
+
+    val_dataloader : torch.utils.data.DataLoader
+        DataLoader used for dataset evaluation.
+
+    total_edit_distance : int
+        Accumulated edit distance across all batches.
+
+    total_target_length : int
+        Total number of target phonemes across all batches.
+
+    Returns
+    -------
+    tuple[float, float]
+        1. element: dataset_loss
+                    Average loss per sample across the dataset.
+
+        2. element: dataset_per
+                    Overall dataset phoneme error rate as a ratio.
+    """
+
+    # Calculate the average loss per sample
+    dataset_loss = true_val_batch_loss / len(val_dataloader.dataset)
+
+    # Calculate the overall PER and avoid division by zero
+    dataset_per = (
+        total_edit_distance / total_target_length
+        if total_target_length > 0
+        else 0.0
+    )
+
+    return dataset_loss, dataset_per
+
+def append_test_results(test_results: list[dict[str, Any]],
+                        step_scales: list[int],
+                        dataset_loss: float,
+                        dataset_per: float,
+                        total_edit_distance: int,
+                        total_target_length: int,
+                        upsampling_method: str,
+                        upsampling_factor: int,
+                        invalid_ctc_samples_before_upsampling: int,
+                        invalid_ctc_samples_after_upsampling: int,
+                        macs: float,
+                        macs_percent: float,
+                        params: int,
+                        trainable_params: int,
+                        decoder: str,
+                        use_vocab_conversion: bool,
+                        phoneme_mapping_type: str) -> None:
+    """
+    Append evaluation results and model configuration information
+    to the test results history.
+
+    Parameters
+    ----------
+    test_results : list[dict[str, Any]]
+        List storing the evaluation results of tested configurations.
+
+    step_scales : list[int]
+        Step scales of the current model configuration.
+
+    dataset_loss : float
+        Average loss across the test dataset.
+
+    dataset_per : float
+        Overall dataset phoneme error rate as a ratio.
+
+    total_edit_distance : int
+        Total edit distance across the dataset.
+
+    total_target_length : int
+        Total number of target phonemes.
+
+    upsampling_method : str
+        Applied upsampling method.
+
+    upsampling_factor : int
+        Factor used for output sequence upsampling.
+
+    invalid_ctc_samples_before_upsampling : int
+        Number of invalid CTC samples before upsampling.
+
+    invalid_ctc_samples_after_upsampling : int
+        Number of invalid CTC samples after upsampling.
+
+    macs : float
+        Number of multiply-accumulate operations.
+
+    macs_percent : float
+        MAC count as a percentage of the reference configuration.
+
+    params : int
+        Total number of model parameters.
+
+    trainable_params : int
+        Number of trainable model parameters.
+
+    decoder : str
+        Name of the applied CTC decoding method.
+
+    use_vocab_conversion : bool
+        Whether phoneme vocabulary conversion is enabled.
+
+    phoneme_mapping_type : str
+        Name of the applied phoneme mapping method.
+
+    Returns
+    -------
+    None
+    """
+
+    # Store evaluation results and configuration information
+    test_results.append({
+        # Model configuration
+        "step_scale": step_scales.copy(),
+
+        # Evaluation metrics
+        "test_loss": dataset_loss,
+        "test_PER": dataset_per,
+        "total_edit_distance": total_edit_distance,
+        "total_target_length": total_target_length,
+
+        # Upsampling configuration and CTC validity
+        "upsampling_method": upsampling_method,
+        "upsampling_factor": upsampling_factor,
+        "invalid_ctc_samples_before_subsampling":
+            invalid_ctc_samples_before_upsampling,
+        "invalid_ctc_samples_after_subsampling":
+            invalid_ctc_samples_after_upsampling,
+
+        # Computational complexity
+        "macs": macs,
+        "macs_percent": macs_percent,
+        "params": params,
+        "trainable_params": trainable_params,
+
+        # Decoding and vocabulary configuration
+        "decoder": decoder,
+        "use_vocab_conversion": use_vocab_conversion,
+        "phoneme_mapping_type": phoneme_mapping_type
+    })
+
+    # Print a summary of the evaluated configuration
+    print(
+        f"Configuration {step_scales} | "
+        f"Loss: {dataset_loss:.4f} | "
+        f"PER: {dataset_per * 100:.2f}%"
+    )
+
+def count_invalid_ctc_samples(targets: torch.Tensor,
+                              target_lengths: torch.Tensor,
+                              output_lengths: torch.Tensor) -> int:
+    """
+    Count samples whose output sequences are too short for valid
+    CTC alignment.
+
+    Parameters
+    ----------
+    targets : torch.Tensor
+        Concatenated target phoneme indices.
+        Shape [sum(target_lengths)].
+
+    target_lengths : torch.Tensor
+        Length of each target sequence.
+        Shape [B].
+
+    output_lengths : torch.Tensor
+        Valid model output lengths.
+        Shape [B].
+
+    Returns
+    -------
+    int
+        Number of samples with insufficient output time steps
+        for valid CTC alignment.
+    """
+
+    invalid_samples = 0
+    offset = 0
+
+    for target_length, output_length in zip(
+        target_lengths.tolist(),
+        output_lengths.tolist()
+    ):
+        target_length = int(target_length)
+        output_length = int(output_length)
+
+        # Extract the target sequence of the current sample
+        target = targets[offset:offset + target_length]
+
+        # Count consecutive identical phoneme indices
+        repeated_pairs = (target[1:] == target[:-1]).sum().item()
+
+        # Calculate the minimum number of time steps required by CTC
+        minimum_output_length = target_length + repeated_pairs
+
+        # Check whether a valid CTC alignment is possible
+        if output_length < minimum_output_length:
+            invalid_samples += 1
+
+        # Advance the offset to the next target sequence
+        offset += target_length
+
+    return invalid_samples
+
+def log_test_phoneme_predictions(log_probs: torch.Tensor,
+                                 valid_output_lengths: torch.Tensor,
+                                 targets: torch.Tensor,
+                                 target_lengths: torch.Tensor,
+                                 decoder: CTCDecoder,
+                                 idx_to_phoneme_vocab: dict[int, str],
+                                 log_file: TextIO,
+                                 batch_idx: int,
+                                 recording_offset: int) -> int:
+    """
+    Decode and log predicted and target phoneme sequences
+    for every recording in the current test batch.
+
+    Parameters
+    ----------
+    log_probs : torch.Tensor
+        Predicted log probabilities.
+        Shape [B, T, vocabulary_size].
+
+    valid_output_lengths : torch.Tensor
+        Valid output lengths after subsampling and optional upsampling.
+        Shape [B].
+
+    targets : torch.Tensor
+        Concatenated target phoneme indices.
+        Shape [sum(target_lengths)].
+
+    target_lengths : torch.Tensor
+        Length of each target sequence.
+        Shape [B].
+
+    decoder : CTCDecoder
+        CTC decoder used to decode model predictions.
+
+    idx_to_phoneme_vocab : dict[int, str]
+        Mapping from phoneme indices to phoneme symbols.
+
+    log_file : TextIO
+        Open file handle for logging model predictions.
+
+    batch_idx : int
+        Current batch index (zero-based).
+
+    recording_offset : int
+        Number of recordings processed in previous batches.
+
+    Returns
+    -------
+    int
+        Updated number of processed recordings.
+    """
+
+    # Decode the entire batch into phoneme index sequences
+    predicted_ids_batch = decoder(
+        logits=log_probs,
+        valid_output_lengths=valid_output_lengths
+    )
+
+    # Transfer target information to CPU and convert to lists
+    target_lengths_list: list[int] = target_lengths.cpu().tolist()
+    targets_list: list[int] = targets.cpu().tolist()
+
+    target_offset = 0
+
+    for sample_idx, predicted_ids in enumerate(predicted_ids_batch):
+
+        # Extract the corresponding target sequence
+        current_target_length = target_lengths_list[sample_idx]
+
+        target_ids = targets_list[
+            target_offset:target_offset + current_target_length
+        ]
+
+        # Advance the offset to the next target sequence
+        target_offset += current_target_length
+
+        # Convert predicted and target indices into phoneme symbols
+        predicted_phonemes = [
+            idx_to_phoneme_vocab[idx]
+            for idx in predicted_ids
+        ]
+
+        target_phonemes = [
+            idx_to_phoneme_vocab[idx]
+            for idx in target_ids
+        ]
+
+        # Calculate the global recording number
+        recording_number = recording_offset + sample_idx + 1
+
+        # Write the prediction and target sequences to the log file
+        log_file.write(
+            f"Batch {batch_idx + 1} - Recording {recording_number}\n"
+            f"PRED: {' '.join(predicted_phonemes)}\n"
+            f"TGT : {' '.join(target_phonemes)}\n"
+            f"{'-' * 50}\n"
+        )
+
+    # Return the updated recording offset
+    return recording_offset + len(predicted_ids_batch)
+
+def initialize_test_predictions_log(path_to_test_save: str | Path,
+                                    step_scales: list[int],
+                                    decoding_method: str) -> tuple[TextIO, str, str]:
+    """
+    Initialize the phoneme prediction log file for a test configuration.
+
+    Parameters
+    ----------
+    path_to_test_save : str | Path
+        Directory in which the test results are saved.
+
+    step_scales : list[int]
+        Step scales of the current model configuration.
+
+    decoding_method : str
+        Name of the applied CTC decoding method.
+
+    Returns
+    -------
+    tuple[TextIO, str, str]
+        1. element: log_file_predictions
+                    Open file handle for logging phoneme predictions.
+
+        2. element: log_file_path
+                    Path to the created log file.
+
+        3. element: step_scales_string
+                    Underscore-separated representation of the step scales.
+    """
+
+    # Create the directory for test results
+    print("path_to_test_save:", path_to_test_save)
+    print("step_scales:", step_scales)
+
+    os.makedirs(path_to_test_save, exist_ok=True)
+
+    # Construct the filename for the current step-scale configuration
+    step_scales_string = "_".join(str(scale) for scale in step_scales)
+
+    log_file_path = os.path.join(
+        path_to_test_save,
+        f"aligned_phn_preds_{step_scales_string}.txt"
+    )
+
+    # Open the prediction log file
+    log_file_predictions = open(
+        log_file_path,
+        "w",
+        encoding="utf-8"
+    )
+
+    # Write configuration information to the log header
+    log_file_predictions.write(
+        "########## TEST PHONEME PREDICTIONS ##########\n"
+        f"Step scales: {step_scales}\n"
+        f"Decoder: {decoding_method}\n"
+        f"{'=' * 50}\n\n"
+    )
+
+    return (
+        log_file_predictions,
+        log_file_path,
+        step_scales_string
+    )

@@ -22,3 +22,6 @@ __pycache__/
 
 # Jupyter Notebook
 .ipynb_checkpoints/
+
+# macOS metadata
+.DS_Store
