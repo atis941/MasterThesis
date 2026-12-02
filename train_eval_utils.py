@@ -701,7 +701,9 @@ def append_test_results(test_results: list,
                         macs_percent: float,
                         params: any,
                         trainable_params: any,
-                        decoder: str):
+                        decoder: str,
+                        use_vocab_conversion: bool,
+                        phoneme_mapping_type: str):
 
 
     test_results.append({
@@ -718,7 +720,9 @@ def append_test_results(test_results: list,
         "macs_percent": macs_percent,
         "params": params,
         "trainable_params": trainable_params,
-        "decoder": decoder
+        "decoder": decoder,
+        "use_vocab_conversion": use_vocab_conversion,
+        "phoneme_mapping_type": phoneme_mapping_type
     })
 
     print(

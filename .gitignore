@@ -1,8 +1,24 @@
+# Documents and archives
 *.doc
-*.txt
-/data
 *.zip
-/TIMIT
-/SSM_TU
-/results
-/S2S_Edge_trained_models
+
+# Datasets
+/data/
+/TIMIT/
+
+# External projects
+/SSM_TU/
+
+# Training outputs
+/results/
+/S2S_Edge_trained_models/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# macOS
+.DS_Store
+
+# Jupyter Notebook
+.ipynb_checkpoints/
